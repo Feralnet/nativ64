@@ -685,6 +685,21 @@ pub fn committed_run(addr: usize) -> Option<(usize, usize)> {
     Some((b + first * PAGE, b + last * PAGE))
 }
 
+/// [`committed_run`] around `addr`, carried on into the allocations that follow it in the
+/// address space while it ends before `upto` and the next one starts committed right there:
+/// the console's address space is flat, and a title may declare one GPU view over memory it
+/// allocated in several pieces.
+pub fn committed_span(addr: usize, upto: usize) -> Option<(usize, usize)> {
+    let (start, mut end) = committed_run(addr)?;
+    while end < upto {
+        match committed_run(end) {
+            Some((s, e)) if s == end => end = e,
+            _ => break,
+        }
+    }
+    Some((start, end))
+}
+
 /// Whether every page of `addr..addr + size` is committed and accessible, in one allocation of
 /// the table.
 pub fn is_committed(addr: usize, size: usize) -> bool {
@@ -1395,6 +1410,25 @@ mod tests {
             // wrong process
             assert_eq!(VirtualFreeEx(0, p, 0, MEM_RELEASE), 0);
             assert_eq!(err(), ERROR_INVALID_HANDLE);
+        }
+    }
+
+    #[test]
+    fn a_committed_span_crosses_adjacent_allocations_only() {
+        let a = alloc(0, 0x50000, MEM_RESERVE, 0x04, None).unwrap();
+        release(a).unwrap();
+        alloc(a, 0x10000, MEM_RESERVE | MEM_COMMIT, 0x04, None).unwrap();
+        alloc(a + 0x10000, 0x20000, MEM_RESERVE | MEM_COMMIT, 0x04, None).unwrap();
+        alloc(a + 0x40000, 0x10000, MEM_RESERVE | MEM_COMMIT, 0x04, None).unwrap();
+        assert_eq!(committed_run(a), Some((a, a + 0x10000)));
+        // no further than asked
+        assert_eq!(committed_span(a, a + 0x1000), Some((a, a + 0x10000)));
+        assert_eq!(committed_span(a, a + 0x10001), Some((a, a + 0x30000)));
+        // a hole ends it
+        assert_eq!(committed_span(a, a + 0x50000), Some((a, a + 0x30000)));
+        assert_eq!(committed_span(a + 0x30000, a + 0x50000), None);
+        for at in [a, a + 0x10000, a + 0x40000] {
+            release(at).unwrap();
         }
     }
 

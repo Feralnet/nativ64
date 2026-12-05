@@ -706,7 +706,7 @@ impl<'g> GpuMemory<'g> {
             return Some(m);
         }
         let align = self.gpu.import_alignment().max(1);
-        let room = self.run_around(at).map_or(1, |(_, run_end)| {
+        let room = self.run_around(at, end).map_or(1, |(_, run_end)| {
             (run_end / align * align).saturating_sub(at)
         });
         let room = cut_around(&self.cuts, at, (at, at.saturating_add(room))).1 - at;
@@ -908,7 +908,7 @@ impl<'g> GpuMemory<'g> {
     /// The window a miss on `at..end` imports; None (logged) when the access does not fit an
     /// import of its run.
     fn plan(&self, at: usize, end: usize) -> Option<Need> {
-        let (start, run_end) = self.run_around(at)?;
+        let (start, run_end) = self.run_around(at, end)?;
         let align = self.gpu.import_alignment().max(1);
         let (start, run_end) = (start.next_multiple_of(align), run_end / align * align);
         if !(start <= at && end <= run_end) {
@@ -966,7 +966,8 @@ impl<'g> GpuMemory<'g> {
         if olds.iter().all(|&(a, b)| start <= a && b <= end) {
             return (start, end);
         }
-        let Some((a, b)) = self.run_around(start) else {
+        let upto = olds.iter().fold(end, |m, &(_, b)| m.max(b));
+        let Some((a, b)) = self.run_around(start, upto) else {
             return (start, end);
         };
         let align = self.gpu.import_alignment().max(1);
@@ -1066,9 +1067,10 @@ impl<'g> GpuMemory<'g> {
     }
 
     /// The host range around `at` an import may cover: the committed run of the memory table,
-    /// else the memory of a descriptor heap.
-    fn run_around(&self, at: usize) -> Option<(usize, usize)> {
-        table::committed_run(at).or_else(|| {
+    /// continued across adjacent allocations as far as `upto` needs, else the memory of a
+    /// descriptor heap.
+    fn run_around(&self, at: usize, upto: usize) -> Option<(usize, usize)> {
+        table::committed_span(at, upto).or_else(|| {
             crate::d3d12::descriptor::heap_ranges()
                 .into_iter()
                 .find(|&(a, n)| a <= at && at < a + n)
@@ -1155,6 +1157,29 @@ mod tests {
         }
         drop(m);
         table::release(at).unwrap();
+    }
+
+    #[test]
+    fn an_access_over_adjacent_allocations_is_imported_whole() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut m = GpuMemory::new(&g);
+        let a = table::alloc(0, 0x40000, RESERVE, RW, None).unwrap();
+        table::release(a).unwrap();
+        let b = a + 0x20000;
+        table::alloc(a, 0x20000, RESERVE | COMMIT, RW, None).unwrap();
+        table::alloc(b, 0x20000, RESERVE | COMMIT, RW, None).unwrap();
+        touch(a, 0x20000);
+        touch(b, 0x20000);
+        let whole = m.translate(a as u64 + 0x100, 0x30000).unwrap();
+        // the second allocation is reached through the same import
+        let inside = m.translate(b as u64, 16).unwrap();
+        assert_eq!(inside.address, whole.address + 0x1ff00);
+        // past the last allocation the access still fails
+        assert!(m.translate(a as u64, 0x60000).is_none());
+        drop(m);
+        table::release(a).unwrap();
+        table::release(b).unwrap();
     }
 
     #[test]
