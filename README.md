@@ -85,7 +85,7 @@ Figures and how to regenerate the card: [`docs/status.md`](docs/status.md).
 
 Early, and **not playable yet**. A title boots, reaches its 3D world with player control and
 runs for 90 minutes without a crash; geometry reaches the renderer, but the final 3D image is
-still black (lighting is the current step).
+still black (lighting is the current step, 6 of 8). Memory use is also being worked on.
 
 - **Boots natively.** A native PE loader (`nativ64-run`, [`docs/loader.md`](docs/loader.md))
   maps the executable and its package DLLs, resolves imports, sets up the TEB/PEB, TLS and
@@ -98,9 +98,9 @@ still black (lighting is the current step).
   commands replayed on **Vulkan 1.3** (own backend, no vkd3d), with a Wayland swapchain
   ([`docs/gpu.md`](docs/gpu.md)).
 - **Own shader translator.** RDNA2 (GFX10) programs become SPIR-V, including compute, mesh,
-  pixel and vertex stages. At `99db96a1` (subgroup 32), **18,538 of 19,101 programs** translate
-  and pass `spirv-val`: **2,417 of 2,734 compute, 6,570 of 6,685 mesh, 8,398 of 8,520 pixel
-  and 1,153 of 1,162 vertex** ([details](docs/shaders.md#reported-corpus-snapshot)).
+  pixel and vertex stages. At `57c036c9` (subgroup 32), **18,751 of 19,101 programs** translate
+  and pass `spirv-val`: **2,572 of 2,734 compute, 6,591 of 6,685 mesh, 8,430 of 8,520 pixel
+  and 1,158 of 1,162 vertex** ([details](docs/shaders.md#reported-corpus-snapshot)).
   Passing `spirv-val` is not proof of correct rendering.
 - **Memory budget.** At **1080p**, the goal is **under 10 GB RAM and 4 GB VRAM**; runs are
   capped at 10 GB of RAM.

@@ -22,25 +22,25 @@
 <rect x="24" y="380" width="752" height="224" rx="8" class="box"/>
 <text x="40" y="406" class="fg" font-size="15" font-weight="700">Shaders (RDNA2 to SPIR-V, validated by spirv-val)</text>
 <text x="40" y="442" class="fg" font-size="13">compute</text>
-<text x="760" y="442" class="mute" font-size="12" text-anchor="end">2,417 / 2,734   <tspan class="fg" font-weight="700">88.4%</tspan></text>
+<text x="760" y="442" class="mute" font-size="12" text-anchor="end">2,572 / 2,734   <tspan class="fg" font-weight="700">94.1%</tspan></text>
 <rect x="40" y="449" width="720" height="8" rx="4" class="track"/>
-<rect x="40" y="449" width="636.5" height="8" rx="4" class="fill"/>
+<rect x="40" y="449" width="677.3" height="8" rx="4" class="fill"/>
 <text x="40" y="476" class="fg" font-size="13">mesh</text>
-<text x="760" y="476" class="mute" font-size="12" text-anchor="end">6,570 / 6,685   <tspan class="fg" font-weight="700">98.3%</tspan></text>
+<text x="760" y="476" class="mute" font-size="12" text-anchor="end">6,591 / 6,685   <tspan class="fg" font-weight="700">98.6%</tspan></text>
 <rect x="40" y="483" width="720" height="8" rx="4" class="track"/>
-<rect x="40" y="483" width="707.6" height="8" rx="4" class="fill"/>
+<rect x="40" y="483" width="709.9" height="8" rx="4" class="fill"/>
 <text x="40" y="510" class="fg" font-size="13">pixel</text>
-<text x="760" y="510" class="mute" font-size="12" text-anchor="end">8,398 / 8,520   <tspan class="fg" font-weight="700">98.6%</tspan></text>
+<text x="760" y="510" class="mute" font-size="12" text-anchor="end">8,430 / 8,520   <tspan class="fg" font-weight="700">98.9%</tspan></text>
 <rect x="40" y="517" width="720" height="8" rx="4" class="track"/>
-<rect x="40" y="517" width="709.7" height="8" rx="4" class="fill"/>
+<rect x="40" y="517" width="712.4" height="8" rx="4" class="fill"/>
 <text x="40" y="544" class="fg" font-size="13">vertex</text>
-<text x="760" y="544" class="mute" font-size="12" text-anchor="end">1,153 / 1,162   <tspan class="fg" font-weight="700">99.2%</tspan></text>
+<text x="760" y="544" class="mute" font-size="12" text-anchor="end">1,158 / 1,162   <tspan class="fg" font-weight="700">99.7%</tspan></text>
 <rect x="40" y="551" width="720" height="8" rx="4" class="track"/>
-<rect x="40" y="551" width="714.4" height="8" rx="4" class="fill"/>
+<rect x="40" y="551" width="717.5" height="8" rx="4" class="fill"/>
 <text x="40" y="584" class="fg" font-size="13" font-weight="700">all programs</text>
-<text x="760" y="584" class="mute" font-size="12" text-anchor="end">18,538 / 19,101   <tspan class="fg" font-weight="700">97.1%</tspan></text>
+<text x="760" y="584" class="mute" font-size="12" text-anchor="end">18,751 / 19,101   <tspan class="fg" font-weight="700">98.2%</tspan></text>
 <rect x="40" y="591" width="720" height="8" rx="4" class="track"/>
-<rect x="40" y="591" width="698.8" height="8" rx="4" class="fill"/>
+<rect x="40" y="591" width="706.8" height="8" rx="4" class="fill"/>
 <path d="M393.0 610H407.0L400.0 621Z" class="arrow"/>
 <rect x="24" y="628" width="752" height="92" rx="8" class="box"/>
 <text x="40" y="654" class="fg" font-size="15" font-weight="700">Rendering verified against a reference</text>
@@ -49,6 +49,6 @@
 <path d="M393.0 726H407.0L400.0 737Z" class="arrow"/>
 <rect x="24" y="744" width="752" height="70" rx="8" class="box"/>
 <text x="40" y="770" class="fg" font-size="15" font-weight="700">On screen</text>
-<text x="40" y="798" class="fg" font-size="13">Reaches the 3D world with player control and runs 90 min without a crash; final 3D image still black</text>
-<text x="24" y="840" class="mute" font-size="11">2026-12-11 · revision 99db96a1 · figures: docs/status.json</text>
+<text x="40" y="798" class="fg" font-size="13">Reaches the 3D world with player control, 90 min without a crash; 3D image still black (lighting 6/8)</text>
+<text x="24" y="840" class="mute" font-size="11">2026-12-12 · revision 57c036c9 · figures: docs/status.json</text>
 </svg>

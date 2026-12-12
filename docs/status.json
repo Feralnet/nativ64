@@ -1,7 +1,7 @@
 {
   "title": "nativ64 pipeline status",
-  "date": "2026-12-11",
-  "revision": "99db96a1",
+  "date": "2026-12-12",
+  "revision": "57c036c9",
   "stages": [
     {
       "title": "Game code",
@@ -27,28 +27,28 @@
       "bars": [
         {
           "label": "compute",
-          "done": 2417,
+          "done": 2572,
           "total": 2734
         },
         {
           "label": "mesh",
-          "done": 6570,
+          "done": 6591,
           "total": 6685
         },
         {
           "label": "pixel",
-          "done": 8398,
+          "done": 8430,
           "total": 8520
         },
         {
           "label": "vertex",
-          "done": 1153,
+          "done": 1158,
           "total": 1162
         }
       ],
       "total": {
         "label": "all programs",
-        "done": 18538,
+        "done": 18751,
         "total": 19101
       }
     },
@@ -59,7 +59,7 @@
     },
     {
       "title": "On screen",
-      "status": "Reaches the 3D world with player control and runs 90 min without a crash; final 3D image still black"
+      "status": "Reaches the 3D world with player control, 90 min without a crash; 3D image still black (lighting 6/8)"
     }
   ]
 }
