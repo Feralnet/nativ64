@@ -29,7 +29,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAGIC: u32 = 0x4834_4E43; // "CNH4"
 const VERSION: u32 = 2;
@@ -245,24 +245,61 @@ fn wait_exit(pid: libc::pid_t) {
     }
 }
 
+/// The peak the child wrote after its blob (KiB; 0: none). A child that answers may end
+/// before the parent's first sample.
+fn reported_peak_kib(out: &[u8]) -> i64 {
+    let Some(n) = out.get(8..16) else { return 0 };
+    let n = u64::from_le_bytes(n.try_into().unwrap()) as usize;
+    n.checked_add(16)
+        .and_then(|at| out.get(at..at.checked_add(8)?))
+        .map_or(0, |p| i64::from_le_bytes(p.try_into().unwrap()))
+}
+
+/// How often a running child's memory peak is read.
+const PEAK_PERIOD: Duration = Duration::from_millis(100);
+
+/// The peak resident size (KiB) of `pid`'s own address space (`VmHWM`; 0: gone or unknown).
+/// Not `wait4`'s `ru_maxrss`: a spawned child borrows the parent's memory until its `exec`,
+/// and the kernel then counts the parent's peak as the child's.
+fn peak_rss_kib(pid: libc::pid_t) -> i64 {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("VmHWM:"))
+                .and_then(|v| v.split_whitespace().next()?.parse().ok())
+        })
+        .unwrap_or(0)
+}
+
 /// Sends the request and reads the whole answer, killing the child at `limit`; reaps it and
-/// returns its output, wait status, resource usage and whether the limit was hit.
+/// returns its output, wait status, peak resident size (KiB, sampled) and whether the limit
+/// was hit.
 fn supervise(
     mut ch: std::process::Child,
     req: &[u8],
     limit: Duration,
-) -> Result<(Vec<u8>, libc::c_int, libc::rusage, bool), ChildError> {
+) -> Result<(Vec<u8>, libc::c_int, i64, bool), ChildError> {
     let pid = ch.id() as libc::pid_t;
     let (done, timer) = channel::<()>();
     let watchdog = std::thread::Builder::new()
         .name("n64-helper-watch".into())
         .spawn(move || {
-            let late = matches!(timer.recv_timeout(limit), Err(RecvTimeoutError::Timeout));
-            if late {
-                // SAFETY: our child, not reaped before this thread is joined.
-                unsafe { libc::kill(pid, libc::SIGKILL) };
+            let start = Instant::now();
+            let mut peak = 0;
+            let mut late = false;
+            while matches!(
+                timer.recv_timeout(PEAK_PERIOD),
+                Err(RecvTimeoutError::Timeout)
+            ) {
+                peak = peak.max(peak_rss_kib(pid));
+                if !late && start.elapsed() >= limit {
+                    late = true;
+                    // SAFETY: our child, not reaped before this thread is joined.
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                }
             }
-            late
+            (late, peak)
         });
     if watchdog.is_err() {
         let _ = ch.kill();
@@ -279,18 +316,19 @@ fn supervise(
     }
     wait_exit(pid);
     drop(done);
-    let late = watchdog.is_ok_and(|w| w.join().unwrap_or(false));
-    // reaped by hand for the rusage: the child's peak RSS
-    // SAFETY: plain out-parameters of our own child.
-    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    let (late, peak) = watchdog
+        .ok()
+        .and_then(|w| w.join().ok())
+        .unwrap_or((false, 0));
     let mut st: libc::c_int = 0;
     loop {
-        if unsafe { libc::wait4(pid, &mut st, 0, &mut ru) } == pid {
-            return Ok((out, st, ru, late));
+        // SAFETY: a plain out-parameter of our own child.
+        if unsafe { libc::waitpid(pid, &mut st, 0) } == pid {
+            return Ok((out, st, peak, late));
         }
         let e = std::io::Error::last_os_error();
         if e.kind() != std::io::ErrorKind::Interrupted {
-            return Err(ChildError::Failed(format!("wait4: {e}")));
+            return Err(ChildError::Failed(format!("waitpid: {e}")));
         }
     }
 }
@@ -335,7 +373,7 @@ impl Drop for ChildSlot {
 }
 
 /// Compiles `words` in a child process and returns its pipeline cache blob with the child's
-/// peak resident memory (KiB, from `wait4`'s `ru_maxrss`): the child's compiler memory dies
+/// peak resident memory (KiB, sampled `VmHWM`): the child's compiler memory dies
 /// with it, and the peak tells how many children the box can run at once.
 pub fn compile_blob(
     vendor: u32,
@@ -365,12 +403,12 @@ pub fn compile_blob(
         })
         .spawn()
         .map_err(|e| ChildError::Failed(format!("spawn: {e}")))?;
-    let (out, st, ru, late) = supervise(ch, &req, timeout())?;
+    let (out, st, peak_kib, late) = supervise(ch, &req, timeout())?;
     if debug {
         eprintln!(
             "nativ64-compile-helper: child status {st}, {} bytes out, peak RSS {} MiB",
             out.len(),
-            ru.ru_maxrss >> 10
+            peak_kib >> 10
         );
     }
     if libc::WIFSIGNALED(st) && libc::WTERMSIG(st) == libc::SIGKILL {
@@ -379,15 +417,16 @@ pub fn compile_blob(
         } else {
             format!(
                 "helper killed (out of memory?), peak RSS {} MiB",
-                ru.ru_maxrss >> 10
+                peak_kib >> 10
             )
         }));
     }
     if !(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0) {
         return Err(ChildError::Failed(format!("helper wait status {st}")));
     }
+    let peak_kib = peak_kib.max(reported_peak_kib(&out));
     decode_response(&out)
-        .map(|b| (b, ru.ru_maxrss))
+        .map(|b| (b, peak_kib))
         .map_err(ChildError::Failed)
 }
 
@@ -621,7 +660,10 @@ pub fn main() -> i32 {
             Err(_) => return fail(5, "vkCreateComputePipelines"),
         }
     };
-    if out.write_all(&encode_response(0, &blob)).is_err() {
+    let mut answer = encode_response(0, &blob);
+    // the pid of this process: `peak_rss_kib` reads its own peak
+    answer.extend_from_slice(&peak_rss_kib(std::process::id() as libc::pid_t).to_le_bytes());
+    if out.write_all(&answer).is_err() {
         return 6;
     }
     0
@@ -683,6 +725,10 @@ mod tests {
         assert_eq!(back, blob);
         assert!(decode_response(&encode_response(7, &[])).is_err());
         assert!(decode_response(&[]).is_err());
+        let mut with_peak = encode_response(0, &blob);
+        with_peak.extend_from_slice(&1234i64.to_le_bytes());
+        assert_eq!(reported_peak_kib(&with_peak), 1234);
+        assert_eq!(reported_peak_kib(&encode_response(0, &blob)), 0);
     }
 
     fn sh(script: &str) -> std::process::Child {
