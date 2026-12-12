@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use super::alu::{exec, Cpu, Ctx, Opd, Unsupported, Wave};
-use super::emit::{translate, translate_wave, Probe, SpirvError};
+use super::emit::{translate_wave, Probe, SpirvError};
 use super::gpu::{self, Gpu, Run};
 use crate::shader::ir::{build, EntryRegs, Func, Reg, Src, Term, Val};
 use crate::shader::structure::{structure, BranchKind, Guard, LaneUse, Scan, Structured, WaveOp};
@@ -23,6 +23,20 @@ use crate::shader::structure::{structure, BranchKind, Guard, LaneUse, Scan, Stru
 // Fixture sections may specify a different LLVM target and wave size.
 
 const FIXTURES: &str = include_str!("fixtures.txt");
+
+/// The translation of a program whose loads of its own data are all proven in bounds: one the
+/// translator clamps at run time instead is an error here. The clamp tests call
+/// `emit::translate`.
+pub(super) fn translate(f: &Func, s: &Structured) -> Result<Probe, SpirvError> {
+    let p = super::emit::translate(f, s)?;
+    if p.clamped != 0 {
+        return Err(SpirvError::Unsupported(Unsupported {
+            chunk: 9,
+            op: "PC-relative load not proven in bounds, clamped at run time".into(),
+        }));
+    }
+    Ok(p)
+}
 
 fn encoding(text: &str) -> Vec<u8> {
     for l in FIXTURES.lines() {
@@ -1057,28 +1071,10 @@ fn pc_relative_loads_refuse_unproved_or_external_addresses() {
     let load = "[w64] s_load_dword s4, s[0:1], s6";
     for (offset, loads, size, reason) in [
         (
-            vec!["[w64] s_mov_b32 s6, s8"],
-            vec![load],
-            32,
-            "complete load range",
-        ),
-        (
             vec!["[w64] s_and_b32 s6, s8, 31", "[w64] s_lshl_b32 s6, s6, 12"],
             vec![load],
             31 * 1024 + 1,
             "exceeds 16384 dwords",
-        ),
-        (
-            vec!["[w64] s_and_b32 s6, s8, 31", "[w64] s_lshl_b32 s6, s6, 2"],
-            vec![load],
-            31,
-            "complete load range",
-        ),
-        (
-            vec!["[w64] s_and_b32 s6, s8, 3", "[w64] s_lshl_b32 s6, s6, 31"],
-            vec![load],
-            32,
-            "no proven unsigned bounds",
         ),
         (
             vec!["[w64] s_and_b32 s6, s8, 31"],
@@ -1087,10 +1083,10 @@ fn pc_relative_loads_refuse_unproved_or_external_addresses() {
             "may be negative",
         ),
         (
-            vec!["[w64] s_and_b32 s6, s8, 31", "[w64] s_add_u32 s0, s0, s8"],
-            vec![load],
+            vec![],
+            vec!["[w64] s_load_dword s4, s[0:1], 0x100"],
             32,
-            "outside a proven PC-relative",
+            "complete load range",
         ),
     ] {
         let f = pc_func(&offset, &loads, size);
@@ -1098,6 +1094,94 @@ fn pc_relative_loads_refuse_unproved_or_external_addresses() {
         assert!(
             matches!(err, SpirvError::Unsupported(ref u) if u.op.contains(reason)),
             "{err}"
+        );
+    }
+}
+
+/// An offset with no proof that it stays in the data is clamped to the embedded constants, and
+/// counted: an index inside the table reads its entry, any other one reads inside the table.
+#[test]
+fn pc_relative_loads_clamp_an_unproven_index_to_the_constant_data() {
+    let load = ["[w64] s_load_dword s4, s[0:1], s6"];
+    for (offset, size, inputs) in [
+        // a register offset nothing bounds
+        (
+            vec!["[w64] s_mov_b32 s6, s8"],
+            32,
+            [(0, 0), (8, 2), (124, 31), (128, 31), (u32::MAX - 3, 31)],
+        ),
+        // a proven bound wider than the table
+        (
+            vec!["[w64] s_and_b32 s6, s8, 31", "[w64] s_lshl_b32 s6, s6, 2"],
+            31,
+            [(0, 0), (8, 8), (30, 30), (31, 30), (u32::MAX, 30)],
+        ),
+    ] {
+        let f = pc_func(&offset, &load, size);
+        let p = super::emit::translate(&f, &structure(&f).unwrap()).unwrap();
+        validate(&p.words);
+        assert_eq!(p.clamped, 1);
+        for (input, entry) in inputs {
+            on_gpu(
+                &runner(&p),
+                &p,
+                &[],
+                &[(Reg::S(8), input)],
+                &[((Reg::S(4), false), 0x80000000 | entry)].into(),
+            );
+        }
+    }
+    // a proven load is not clamped
+    let f = pc_func(&["[w64] s_and_b32 s6, s8, 31"], &load, 32);
+    assert_eq!(
+        super::emit::translate(&f, &structure(&f).unwrap())
+            .unwrap()
+            .clamped,
+        0
+    );
+}
+
+/// A table index converted from a float: no instruction bounds it, the vector address is
+/// clamped to the table.
+#[test]
+fn pc_relative_global_loads_clamp_a_float_derived_index() {
+    let lines = [
+        "[w64] v_mov_b32 v1, s8",
+        "[w64] v_cvt_i32_f32 v2, v1",
+        "[w64] v_ashrrev_i32 v3, 31, v2",
+        "[w64] v_lshlrev_b64 v[5:6], 2, v[2:3]",
+        "[w64] v_add_co_u32 v5, vcc, v5, s0",
+        "[w64] v_add_co_ci_u32 v6, vcc, s1, v6, vcc",
+    ];
+    let load = ["[w64] global_load_dword v7, v[5:6], off"];
+    let f = pc_func(&lines, &load, 8);
+    let p = super::emit::translate(&f, &structure(&f).unwrap()).unwrap();
+    validate(&p.words);
+    assert_eq!(p.clamped, 1);
+    for (index, entry) in [
+        (0.0f32, 0),
+        (3.7, 3),
+        (7.0, 7),
+        (8.0, 7),
+        (1.0e6, 7),
+        // below the constants, the padding after the code; further below, the last entry
+        (-2.0, u32::MAX),
+        (-1.0e6, 7),
+    ] {
+        on_gpu(
+            &runner(&p),
+            &p,
+            &[],
+            &[(Reg::S(8), index.to_bits())],
+            &[(
+                (Reg::V(7), false),
+                if entry == u32::MAX {
+                    0
+                } else {
+                    0x80000000 | entry
+                },
+            )]
+            .into(),
         );
     }
 }
@@ -1247,10 +1331,7 @@ fn pc_relative_dynamic_bases_preserve_alignment_and_load_widths() {
         }
         let f = pc_func(&add, &[load], 30 + n);
         let e = module_of(&f).unwrap_err().to_string();
-        assert!(
-            e.contains("complete load range") || e.contains("missing bounded scalar address proof"),
-            "{e}"
-        );
+        assert!(e.contains("not proven in bounds"), "{e}");
     }
     // Low bits of the computed base and the SGPR offset are discarded separately.
     let f = pc_func(
@@ -1336,8 +1417,10 @@ fn pc_relative_address_construction_refusal_edges() {
         let f = pc_func(&lines, &loads, 32);
         let e = module_of(&f).unwrap_err();
         assert!(matches!(e, SpirvError::Unsupported(_)), "{e}");
+        // an unbounded offset is clamped, any broken address construction is refused
         assert!(
-            e.to_string().contains(reason) && e.to_string().contains(" at +0x"),
+            (e.to_string().contains(reason) && e.to_string().contains(" at +0x"))
+                || e.to_string().contains("not proven in bounds"),
             "{e}"
         );
     }
@@ -2318,7 +2401,7 @@ fn pc_relative_global_loads_refuse_unproved_modifiers() {
             let e =
                 translate(&f, &st).expect_err("REFUSED: modified operands need their own proof");
             assert!(
-                e.to_string().contains("PC-relative"),
+                e.to_string().contains("PC-relative") || e.to_string().contains("unsupported: v_"),
                 "{target} variant {variant}: {e}"
             );
         }
@@ -2372,8 +2455,12 @@ fn pc_relative_global_loads_refuse_unproved_modifiers() {
         } else {
             sd.omod = 1;
         }
+        // the index is no longer proven; the modified instruction itself does not translate
         let e = module_of(&f).expect_err("REFUSED: SDWA result modifier");
-        assert!(e.to_string().contains("PC-relative"), "{e}");
+        assert!(
+            e.to_string().contains("PC-relative") || e.to_string().contains("unsupported: v_"),
+            "{e}"
+        );
     }
 }
 
@@ -2443,10 +2530,10 @@ fn pc_relative_global_loads_follow_a_counted_loop_through_vgprs() {
     assert!(module_of(&f).is_err());
 }
 
-/// The cbuffer-index assumption: a table index read from the draw's data, with no bound in the
-/// instructions, clamps to the whole program image.
+/// A table index read from the draw's data, with no bound in the instructions, clamps to the
+/// constant data.
 #[test]
-fn pc_relative_loads_clamp_a_cbuffer_index_to_the_image() {
+fn pc_relative_loads_clamp_a_cbuffer_index_to_the_data() {
     let index = |first: &'static str, shift: &'static str| {
         vec![
             "[w64] v_mov_b32 v1, s8",
@@ -2463,10 +2550,10 @@ fn pc_relative_loads_clamp_a_cbuffer_index_to_the_image() {
         "[w64] s_lshl_b64 s[6:7], s[6:7], 2",
     );
     let f = pc_func(&lines, &load, 8);
-    let p = translate(&f, &structure(&f).unwrap()).unwrap();
+    let p = super::emit::translate(&f, &structure(&f).unwrap()).unwrap();
     validate(&p.words);
-    // inside the image the dword is the console's (the data, and the zero padding before it);
-    // outside it (either side, undefined there) the address clamps to the last dword
+    // inside the data the dword is the console's; outside it (either side) the address clamps
+    // to the last dword
     for (v1, want) in [
         (0, 0x80000000),
         (3, 0x80000003),
@@ -2496,7 +2583,7 @@ fn pc_relative_loads_clamp_a_cbuffer_index_to_the_image() {
         "[w64] s_addc_u32 s3, s7, s1",
     ];
     let f = pc_func(&lines, &load, 8);
-    let p = translate(&f, &structure(&f).unwrap()).unwrap();
+    let p = super::emit::translate(&f, &structure(&f).unwrap()).unwrap();
     for (v1, want) in [(0, 0x80000001), (2, 0x80000007), (3, 0x80000007)] {
         on_gpu(
             &runner(&p),
@@ -2506,36 +2593,6 @@ fn pc_relative_loads_clamp_a_cbuffer_index_to_the_image() {
             &[((Reg::S(4), false), want)].into(),
         );
     }
-    // an argument that no constant buffer or first-lane read gave, a scale other than a
-    // dword's, and a high half that is not the sign of the low one stay refused
-    let plain = index(
-        "[w64] s_mov_b32 s6, s8",
-        "[w64] s_lshl_b64 s[6:7], s[6:7], 2",
-    );
-    assert!(module_of(&pc_func(&plain, &load, 8)).is_err());
-    let wide = index(
-        "[w64] v_readfirstlane_b32 s6, v1",
-        "[w64] s_lshl_b64 s[6:7], s[6:7], 3",
-    );
-    assert!(module_of(&pc_func(&wide, &load, 8)).is_err());
-    let mut unsigned = lines.to_vec();
-    unsigned[4] = "[w64] s_mov_b32 s7, 0";
-    assert!(module_of(&pc_func(&unsigned, &load, 8)).is_err());
-    // the assumption is for a scalar load: a vector read of the image stays refused
-    let mut vector = lines.to_vec();
-    vector.truncate(6);
-    vector.extend([
-        "[w64] v_mov_b32 v7, s6",
-        "[w64] v_mov_b32 v4, 0",
-        "[w64] v_add_co_u32 v5, vcc, v7, s0",
-        PC_LANE_CARRY,
-    ]);
-    assert!(module_of(&pc_func(
-        &vector,
-        &["[w64] global_load_dword v7, v[5:6], off"],
-        8
-    ))
-    .is_err());
 }
 
 /// The assumed address adds the register offset once and the immediate as a signed count.
@@ -2561,7 +2618,35 @@ fn pc_relative_cbuffer_index_keeps_register_and_signed_immediate_offsets() {
         ),
     ] {
         let f = pc_func(&head, &[load], 8);
-        let p = translate(&f, &structure(&f).unwrap()).unwrap();
+        let p = super::emit::translate(&f, &structure(&f).unwrap()).unwrap();
+        on_gpu(
+            &runner(&p),
+            &p,
+            &[],
+            &[(Reg::S(8), v1)],
+            &[((Reg::S(4), false), want)].into(),
+        );
+    }
+}
+
+/// A negative constant added to a clamped address (with its `-1` high half) stays clamped.
+#[test]
+fn pc_relative_clamped_addresses_take_negative_constant_offsets() {
+    let lines = [
+        "[w64] v_mov_b32 v1, s8",
+        "[w64] v_readfirstlane_b32 s6, v1",
+        "[w64] s_ashr_i32 s7, s6, 31",
+        "[w64] s_lshl_b64 s[6:7], s[6:7], 2",
+        "[w64] s_add_u32 s2, s6, s0",
+        "[w64] s_addc_u32 s3, s7, s1",
+        "[w64] s_add_u32 s2, s2, -4",
+        "[w64] s_addc_u32 s3, s3, -1",
+    ];
+    let f = pc_func(&lines, &["[w64] s_load_dword s4, s[2:3], 0"], 8);
+    let p = super::emit::translate(&f, &structure(&f).unwrap()).unwrap();
+    validate(&p.words);
+    assert_eq!(p.clamped, 1);
+    for (v1, want) in [(1, 0x80000000), (3, 0x80000002), (100, 0x80000007)] {
         on_gpu(
             &runner(&p),
             &p,
@@ -2648,11 +2733,7 @@ fn pc_relative_offsets_cannot_read_instructions_or_control_flow() {
     ]);
     let f = build(&c, 0, false, &EntryRegs::new().with_sgprs(8..12)).unwrap();
     let e = module_of(&f).unwrap_err();
-    assert!(
-        e.to_string().contains("s_load_dword at +0x10")
-            && e.to_string().contains("complete load range"),
-        "{e}"
-    );
+    assert!(e.to_string().contains("not proven in bounds"), "{e}");
     let f = pc_func(
         &[
             "[w64] s_and_b32 s6, s8, 31",

@@ -107,6 +107,8 @@ pub struct Probe {
     pub inputs: Vec<Reg>,
     /// Binding 1: one dword per variable, in this order; a mask is 0 or 1.
     pub outputs: Vec<(Reg, bool)>,
+    /// Loads of the program data clamped at run time.
+    pub clamped: u32,
 }
 
 /// The code the `target` variable takes for a multi-level `Br` (0 means none).
@@ -795,6 +797,8 @@ struct Tr<'a> {
     /// Read-only native constant arrays, shared by loads of the same byte range.
     code_arrays: HashMap<(u32, u32), u32>,
     code_values: code_data::CodeValues,
+    /// The loads of the program's data whose address is clamped, not proven in bounds.
+    clamped: u32,
     code_vars: HashMap<Reg, u32>,
 }
 
@@ -879,20 +883,22 @@ pub(crate) fn translate_wave(f: &Func, s: &Structured, lanes: u32) -> Result<Pro
 /// The probe for a host that may lack what the default one has.
 #[cfg(test)]
 pub(crate) fn translate_on(f: &Func, s: &Structured, host: Host) -> Result<Probe, SpirvError> {
-    let (words, inputs, outputs, _, _, _) = build(f, s, None, None, host)?;
+    let (words, inputs, outputs, _, _, _, clamped) = build(f, s, None, None, host)?;
     Ok(Probe {
         words,
         inputs,
         outputs,
+        clamped,
     })
 }
 
 fn probe(f: &Func, s: &Structured, lanes: Option<u32>) -> Result<Probe, SpirvError> {
-    let (words, inputs, outputs, _, _, _) = build(f, s, None, lanes, Host::default())?;
+    let (words, inputs, outputs, _, _, _, clamped) = build(f, s, None, lanes, Host::default())?;
     Ok(Probe {
         words,
         inputs,
         outputs,
+        clamped,
     })
 }
 
@@ -904,9 +910,10 @@ pub fn translate_io(
     io: &StageIo,
     host: Host,
 ) -> Result<Translated, SpirvError> {
-    let (words, _, _, samplers, flags, pointers) = build(f, s, Some(io), None, host)?;
+    let (words, _, _, samplers, flags, pointers, clamped) = build(f, s, Some(io), None, host)?;
     Ok(Translated {
         pointers,
+        clamped,
         words,
         samplers,
         images: flags.0,
@@ -923,6 +930,7 @@ type Built = (
     Vec<SamplerDesc>,
     (bool, bool, bool),
     Vec<RootPointer>,
+    u32,
 );
 
 /// The full-subgroup width a stage using `LaneUse::Rank` needs (its console wave), else 0.
@@ -1097,6 +1105,7 @@ fn build<'a>(
         code_arrays: HashMap::default(),
         code_values,
         code_vars: HashMap::default(),
+        clamped: 0,
     };
     let entry = t.g.m.id();
     t.g.label(entry);
@@ -1197,7 +1206,7 @@ fn build<'a>(
             limit: host.max_module_words,
         });
     }
-    Ok((words, inputs, outputs, samplers, flags, pointers))
+    Ok((words, inputs, outputs, samplers, flags, pointers, t.clamped))
 }
 
 impl Tr<'_> {

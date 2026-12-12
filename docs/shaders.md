@@ -1369,7 +1369,8 @@ supported width (`s_load_dword`, x2, x4, x8, x16).
 Address provenance propagates through SSA, including implicit SCC operands. Only the
 listed constructions consume it: numerical uses of code halves or carries, mixed
 code/numeric phis, recurrences, unbounded or wrapping additions, mismatched halves,
-missing/overwritten carries and out-of-slice reads remain refused. Diagnostics name the
+missing/overwritten carries and constant out-of-slice reads remain refused (an offset that is
+merely not bounded is clamped at run time, below). Diagnostics name the
 instruction (or phi), its byte offset and the missing proof. These conservative analyses
 have a depth limit of 24; pair matching additionally permits at most 1024 visits per load.
 The IR's existing constant, aligned, in-slice `s_setpc_b64` targets remain direct jumps,
@@ -1422,10 +1423,15 @@ register variable, so the emitter reads the older value from it. The walk is lim
 1024 values; past that only the 16 nearest writes are followed. It runs once per old
 operand and only where a code address can reach.
 
-Kept refusals, because the index has no static bound: an index read from a root constant at
-run time (seen at byte offset 0x268 of the shader), and an index produced by
-`v_cvt_i32_f32` then `v_readfirstlane_b32` (offsets 0x608, 0x620 and 0x624). Bounding either
-would need the value range of data, which the translator does not have.
+**Run-time clamp.** An index no proof bounds (a float converted to an integer, a value read
+from a constant buffer or a first lane, a bound wider than the data) is not refused: the load
+address is clamped to the embedded data. The table is the constant data after the code when the
+base address points there, else the whole program image. An index inside it reads the dword the
+console reads; an index outside it, undefined on the console's side of the program, reads other
+embedded bytes (the last entry for an address past either end). The address construction is
+still checked: a broken carry, a mismatched high half (other than zero or the sign of the
+offset) or a constant offset past the data stays refused. Proven loads are not clamped.
+`nativ64-shader --spirv --stats` counts the clamped loads and the programs that have one.
 
 Low halves are emitted into a separate bank of Private byte-offset variables. High halves
 and carries remain symbolic; none is replaced by a device address or an arbitrary numeric

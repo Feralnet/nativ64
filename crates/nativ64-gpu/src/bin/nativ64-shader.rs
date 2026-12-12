@@ -1041,6 +1041,8 @@ fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32) -> ExitCode {
     let mut other: BTreeMap<String, u32> = BTreeMap::new();
     let mut invalid: Vec<(u64, String)> = Vec::new();
     let mut no_val = false;
+    // programs and sites whose PC-relative loads are clamped at run time
+    let mut clamped = [0u32; 2];
     // validated module sizes in words, with their file
     let mut sizes: Vec<(usize, &str)> = Vec::new();
     // fp16/packed PS: candidates, standalone valid, pair translated, pair valid, newly valid.
@@ -1173,13 +1175,19 @@ fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32) -> ExitCode {
             let built = match &io {
                 Some(io) => shader::io::refuse_entry(rec)
                     .and_then(|()| spirv::translate_io(&func, &st, io, spirv::Host::default()))
-                    .map(|t| (t.words, t.memory_addresses)),
-                None => spirv::translate(&func, &st).map(|p| (p.words, false)),
+                    .map(|t| (t.words, t.memory_addresses, t.clamped)),
+                None => spirv::translate(&func, &st).map(|p| (p.words, false, p.clamped)),
             };
-            if matches!(built, Ok((_, true))) && !refused {
+            if matches!(built, Ok((_, true, _))) && !refused {
                 *loaded_address.entry(name.to_string()).or_default() += 1;
             }
-            let built = built.map(|(words, _)| words);
+            if let Ok((_, _, n @ 1..)) = built {
+                if !refused {
+                    clamped[0] += 1;
+                    clamped[1] += n;
+                }
+            }
+            let built = built.map(|(words, _, _)| words);
             match built {
                 Ok(words) if refused => {
                     if matches!(spirv_val(&words, &scratch), Some(Ok(()))) {
@@ -1340,6 +1348,10 @@ fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32) -> ExitCode {
         sum[2],
         sum[3],
         if no_val { " (spirv-val not found)" } else { "" }
+    );
+    println!(
+        "programs with clamped PC-relative loads: {} ({} sites)",
+        clamped[0], clamped[1]
     );
     sizes.sort_unstable_by(|a, b| b.cmp(a));
     println!(

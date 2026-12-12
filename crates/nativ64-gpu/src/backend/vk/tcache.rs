@@ -314,6 +314,8 @@ fn put_translated(out: &mut Vec<u8>, t: &Translated) {
         memory_addresses,
         pointers,
         full_subgroups,
+        // a figure of the translation, only the corpus measure reads it
+        clamped: _,
     } = t;
     out.extend((words.len() as u32).to_le_bytes());
     for w in words {
@@ -474,6 +476,7 @@ fn get_translated(r: &mut Reader) -> Option<Translated> {
         memory_addresses,
         pointers,
         full_subgroups,
+        clamped: 0,
     })
 }
 
@@ -617,6 +620,7 @@ mod tests {
 
     fn tr(seed: u32) -> Translated {
         Translated {
+            clamped: 0,
             words: vec![0x0723_0203, seed, 3, 4],
             samplers: vec![SamplerDesc {
                 address: [1, 2, 3],

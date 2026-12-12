@@ -267,6 +267,8 @@ pub enum PointerForm {
 /// set 1, binding k.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Translated {
+    /// Loads of the program data clamped at run time.
+    pub clamped: u32,
     pub words: Vec<u32>,
     pub samplers: Vec<SamplerDesc>,
     /// The entry reads a texture or a sampler of the bindless set (set 0, binding 0 or 2) or a

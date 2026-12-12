@@ -2774,3 +2774,10 @@ f4020a7e	v_mov_b32 v5, 2.0
 840004f4000000fa	s_load_dwordx2 s[2:3], s[8:9], 0x0
 010001d502002900	v_cndmask_b32_e64 v1, s2, 0, s10
 030001d580042800	v_cndmask_b32_e64 v3, 0, s2, s10
+000100f4000100fa	[w64] s_load_dword s4, s[0:1], 0x100
+0111047e	[w64] v_cvt_i32_f32 v2, v1
+0500ffd682040202	[w64] v_lshlrev_b64 v[5:6], 2, v[2:3]
+056a0fd705010002	[w64] v_add_co_u32 v5, vcc, v5, s0
+010c0c50	[w64] v_add_co_ci_u32 v6, vcc, s1, v6, vcc
+02c40280	[w64] s_add_u32 s2, s2, -4
+03c10382	[w64] s_addc_u32 s3, s3, -1
