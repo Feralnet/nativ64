@@ -21,6 +21,7 @@ fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("--nativ64-compile-helper") {
         return ExitCode::from(nativ64_gpu::compile_helper::main() as u8);
     }
+    nativ64_gpu::compile_helper::serve_from_current_exe();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let check = args.iter().any(|a| a == "--check");
     let all = args.iter().any(|a| a == "--all");

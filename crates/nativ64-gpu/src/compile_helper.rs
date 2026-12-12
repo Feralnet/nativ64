@@ -14,18 +14,28 @@
 //! count, static sampler count, then the static samplers of set 1 (17 bytes each, so that the
 //! child builds the parent's pipeline layout) and the SPIR-V words (u32 LE); response = magic, status (0 ok), blob
 //! length (u64), then the cache blob.
+//!
+//! A child dies with its parent, is preferred by the OOM killer and is killed after
+//! `NATIV64_COMPILE_HELPER_TIMEOUT_S` (default 1800). One killed that way (or by the OOM
+//! killer) is not compiled in process: the parent would pay the memory or the time that the
+//! child could not.
 
 use crate::shader::resource::SamplerDesc;
 use ash::vk;
 use std::io::{Read, Write};
+use std::os::fd::FromRawFd;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::Mutex;
+use std::time::Duration;
 
 const MAGIC: u32 = 0x4834_4E43; // "CNH4"
 const VERSION: u32 = 2;
 const SAMPLER_BYTES: usize = 17;
+/// The parent's pid, for a child to tell that its parent is already gone.
+const PARENT_ENV: &str = "NATIV64_COMPILE_HELPER_PARENT";
 
 /// One compile request: the module and the stage flags the parent would use.
 pub struct Request {
@@ -157,11 +167,13 @@ fn decode_response(b: &[u8]) -> Result<Vec<u8>, String> {
     Ok(b[16..16 + n].to_vec())
 }
 
-/// How the child is reached: an explicit binary, the sibling `nativ64-compile-helper`, or
-/// the current executable in `--nativ64-compile-helper` mode.
-enum Child {
-    Bin(PathBuf),
-    SameExe,
+/// Set by a binary whose `main` serves `--nativ64-compile-helper`.
+static SERVES_ITSELF: AtomicBool = AtomicBool::new(false);
+
+/// The running executable serves `--nativ64-compile-helper`: it is then its own helper,
+/// preferred to a sibling binary that may be left over from an older build.
+pub fn serve_from_current_exe() {
+    SERVES_ITSELF.store(true, Ordering::Relaxed);
 }
 
 /// The `nativ64-compile-helper` binary next to the current executable (walking up a few
@@ -179,15 +191,108 @@ pub fn helper_bin_path() -> Option<PathBuf> {
     None
 }
 
-fn child() -> Option<Child> {
+/// The child's command: `NATIV64_COMPILE_HELPER_BIN`, the running executable when it
+/// serves the helper, or the sibling binary.
+fn command() -> Option<Command> {
     if let Some(p) = std::env::var_os("NATIV64_COMPILE_HELPER_BIN") {
         let p = PathBuf::from(p);
-        return p.is_file().then_some(Child::Bin(p));
+        return p.is_file().then(|| Command::new(p));
     }
-    if let Some(c) = helper_bin_path() {
-        return Some(Child::Bin(c));
+    if SERVES_ITSELF.load(Ordering::Relaxed) {
+        // the image that runs, even if the file was rebuilt or removed since
+        let mut c = Command::new("/proc/self/exe");
+        c.arg("--nativ64-compile-helper");
+        return Some(c);
     }
-    Some(Child::SameExe)
+    helper_bin_path().map(Command::new)
+}
+
+fn timeout() -> Duration {
+    Duration::from_secs(
+        std::env::var("NATIV64_COMPILE_HELPER_TIMEOUT_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(1800),
+    )
+}
+
+/// Why a child gave no blob.
+#[derive(Debug)]
+pub enum ChildError {
+    /// It could not run or refused the module: the in-process compile may still work.
+    Failed(String),
+    /// Killed by the OOM killer or at the time limit: the in-process compile would take the
+    /// parent down with it.
+    Killed(String),
+}
+
+/// Waits for `pid` to end without reaping it.
+fn wait_exit(pid: libc::pid_t) {
+    loop {
+        // SAFETY: a plain wait on our own child; `info` is written by the kernel.
+        let r = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if r == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return;
+        }
+    }
+}
+
+/// Sends the request and reads the whole answer, killing the child at `limit`; reaps it and
+/// returns its output, wait status, resource usage and whether the limit was hit.
+fn supervise(
+    mut ch: std::process::Child,
+    req: &[u8],
+    limit: Duration,
+) -> Result<(Vec<u8>, libc::c_int, libc::rusage, bool), ChildError> {
+    let pid = ch.id() as libc::pid_t;
+    let (done, timer) = channel::<()>();
+    let watchdog = std::thread::Builder::new()
+        .name("n64-helper-watch".into())
+        .spawn(move || {
+            let late = matches!(timer.recv_timeout(limit), Err(RecvTimeoutError::Timeout));
+            if late {
+                // SAFETY: our child, not reaped before this thread is joined.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+            late
+        });
+    if watchdog.is_err() {
+        let _ = ch.kill();
+    }
+    if let Some(mut stdin) = ch.stdin.take() {
+        // a child that died early is reported by its status
+        let _ = stdin.write_all(req);
+    } // stdin closed: end of request
+    let mut out = Vec::new();
+    if let Some(mut stdout) = ch.stdout.take() {
+        if stdout.read_to_end(&mut out).is_err() {
+            let _ = ch.kill();
+        }
+    }
+    wait_exit(pid);
+    drop(done);
+    let late = watchdog.is_ok_and(|w| w.join().unwrap_or(false));
+    // reaped by hand for the rusage: the child's peak RSS
+    // SAFETY: plain out-parameters of our own child.
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    let mut st: libc::c_int = 0;
+    loop {
+        if unsafe { libc::wait4(pid, &mut st, 0, &mut ru) } == pid {
+            return Ok((out, st, ru, late));
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(ChildError::Failed(format!("wait4: {e}")));
+        }
+    }
 }
 
 /// How many helper children may run at once (`NATIV64_HELPER_CHILDREN`, default 1): a
@@ -238,7 +343,7 @@ pub fn compile_blob(
     required: u32,
     full: bool,
     samplers: &[SamplerDesc],
-) -> Option<(Vec<u8>, i64)> {
+) -> Result<(Vec<u8>, i64), ChildError> {
     let _slot = ChildSlot::take();
     let req = encode_request(&Request {
         vendor,
@@ -247,44 +352,20 @@ pub fn compile_blob(
         samplers: samplers.to_vec(),
         words: words.to_vec(),
     });
-    let mut cmd = match child()? {
-        Child::Bin(p) => Command::new(p),
-        Child::SameExe => {
-            let exe = std::env::current_exe().ok()?;
-            let mut c = Command::new(exe);
-            c.arg("--nativ64-compile-helper");
-            c
-        }
-    };
+    let mut cmd = command().ok_or_else(|| ChildError::Failed("no helper binary".into()))?;
     let debug = std::env::var_os("NATIV64_COMPILE_HELPER_DEBUG").is_some();
-    let mut ch = match cmd
+    let ch = cmd
+        .env(PARENT_ENV, std::process::id().to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(if debug { Stdio::inherit() } else { Stdio::null() })
+        .stderr(if debug {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        })
         .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            if debug {
-                eprintln!("nativ64-compile-helper: spawn: {e}");
-            }
-            return None;
-        }
-    };
-    {
-        let mut stdin = ch.stdin.take()?;
-        let _ = stdin.write_all(&req);
-    } // stdin closed: end of request
-    let mut out = Vec::new();
-    ch.stdout.take()?.read_to_end(&mut out).ok()?;
-    // reaped by hand for the rusage: the child's peak RSS
-    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-    let mut st: libc::c_int = 0;
-    let pid = ch.id() as i32;
-    if unsafe { libc::wait4(pid, &mut st, 0, &mut ru) } != pid {
-        return None;
-    }
-    let ok = libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0;
+        .map_err(|e| ChildError::Failed(format!("spawn: {e}")))?;
+    let (out, st, ru, late) = supervise(ch, &req, timeout())?;
     if debug {
         eprintln!(
             "nativ64-compile-helper: child status {st}, {} bytes out, peak RSS {} MiB",
@@ -292,10 +373,22 @@ pub fn compile_blob(
             ru.ru_maxrss >> 10
         );
     }
-    if !ok {
-        return None;
+    if libc::WIFSIGNALED(st) && libc::WTERMSIG(st) == libc::SIGKILL {
+        return Err(ChildError::Killed(if late {
+            "helper killed at its time limit".into()
+        } else {
+            format!(
+                "helper killed (out of memory?), peak RSS {} MiB",
+                ru.ru_maxrss >> 10
+            )
+        }));
     }
-    decode_response(&out).ok().map(|b| (b, ru.ru_maxrss))
+    if !(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0) {
+        return Err(ChildError::Failed(format!("helper wait status {st}")));
+    }
+    decode_response(&out)
+        .map(|b| (b, ru.ru_maxrss))
+        .map_err(ChildError::Failed)
 }
 
 /// Whether the device has `pipelineCreationCacheControl`: without it a cache hit cannot be
@@ -418,6 +511,30 @@ impl Stage<'_> {
 /// The device is opened exactly like the parent's (`Gpu::open`): same extensions and
 /// features, so the module compiles the same way (a bare device segfaults RADV).
 pub fn main() -> i32 {
+    // die with the parent (an orphan would keep its memory and the run's lock), and be the
+    // OOM killer's first choice
+    // SAFETY: the calling process's own death signal.
+    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+    if let Some(parent) = std::env::var(PARENT_ENV)
+        .ok()
+        .and_then(|v| v.parse::<libc::pid_t>().ok())
+    {
+        // SAFETY: a plain query. The parent may have left before the signal was set.
+        if unsafe { libc::getppid() } != parent {
+            return 2;
+        }
+    }
+    let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
+    // the answer goes to a private copy of stdout: what drivers and layers print there must
+    // not end up in it
+    // SAFETY: dup and dup2 on the standard descriptors; the copy is owned by `out`.
+    let mut out = unsafe {
+        let fd = libc::dup(1);
+        if fd < 0 || libc::dup2(2, 1) < 0 {
+            return 2;
+        }
+        std::fs::File::from_raw_fd(fd)
+    };
     let mut req = Vec::new();
     if std::io::stdin().read_to_end(&mut req).is_err() {
         return 2;
@@ -431,7 +548,6 @@ pub fn main() -> i32 {
     };
     let fail = |code: i32, why: &str| -> i32 {
         eprintln!("nativ64-compile-helper: {why}");
-        let _ = std::io::stdout().write_all(&encode_response(1, &[]));
         code
     };
     let gpu = match crate::backend::vk::Gpu::open() {
@@ -444,10 +560,9 @@ pub fn main() -> i32 {
             Ok(c) => c,
             Err(_) => return fail(4, "vk create"),
         };
-        let module = match dev.create_shader_module(
-            &vk::ShaderModuleCreateInfo::default().code(&r.words),
-            None,
-        ) {
+        let module = match dev
+            .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&r.words), None)
+        {
             Ok(m) => m,
             Err(_) => return fail(4, "vk create"),
         };
@@ -506,8 +621,9 @@ pub fn main() -> i32 {
             Err(_) => return fail(5, "vkCreateComputePipelines"),
         }
     };
-    let _ = std::io::stdout().write_all(&encode_response(0, &blob));
-    let _ = std::io::stdout().flush();
+    if out.write_all(&encode_response(0, &blob)).is_err() {
+        return 6;
+    }
     0
 }
 
@@ -548,14 +664,16 @@ mod tests {
     #[test]
     fn a_bad_request_is_refused() {
         assert!(decode_request(&[]).is_err());
-        assert!(decode_request(&encode_request(&Request {
-            vendor: 0,
-            required: 0,
-            full: false,
-            samplers: Vec::new(),
-            words: vec![1],
-        })[..20])
-            .is_err());
+        assert!(decode_request(
+            &encode_request(&Request {
+                vendor: 0,
+                required: 0,
+                full: false,
+                samplers: Vec::new(),
+                words: vec![1],
+            })[..20]
+        )
+        .is_err());
     }
 
     #[test]
@@ -565,5 +683,34 @@ mod tests {
         assert_eq!(back, blob);
         assert!(decode_response(&encode_response(7, &[])).is_err());
         assert!(decode_response(&[]).is_err());
+    }
+
+    fn sh(script: &str) -> std::process::Child {
+        Command::new("sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("sh")
+    }
+
+    #[test]
+    fn a_child_past_its_time_limit_is_killed_and_reaped() {
+        let (_, st, _, late) = supervise(
+            sh("exec sleep 30"),
+            &vec![0u8; 1 << 20],
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        assert!(late);
+        assert!(libc::WIFSIGNALED(st) && libc::WTERMSIG(st) == libc::SIGKILL);
+    }
+
+    #[test]
+    fn a_child_that_ends_in_time_is_not_late() {
+        let (out, st, _, late) = supervise(sh("cat"), b"abc", Duration::from_secs(30)).unwrap();
+        assert!(!late);
+        assert_eq!(out, b"abc");
+        assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0);
     }
 }

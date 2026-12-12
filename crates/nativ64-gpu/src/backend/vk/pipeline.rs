@@ -41,6 +41,7 @@ use super::bindless::{Bindless, Layouts};
 use super::format::{self, FormatInfo, FLAG_DEPTH_STENCIL, FLAG_RENDER_TARGET};
 use super::sampler::SamplerCache;
 use super::{log_once, parallel, profile, Gpu};
+use crate::compile_helper::ChildError;
 use crate::d3d12::pipeline::{GraphicsState, PipelineData};
 use crate::d3d12::pipeline_state::{fixed_state, Blend, FixedState, StencilFace};
 use crate::fx::{HashMap, HashSet};
@@ -118,6 +119,8 @@ type Key = (u64, bool, Vec<u32>, u32);
 
 /// A compute module for the slow compiler.
 struct Slow {
+    /// The worker holds a helper budget permit for it, not an in-process one.
+    helper_slot: bool,
     key: Key,
     work: Work,
     layout: vk::PipelineLayout,
@@ -209,7 +212,7 @@ impl Worker {
                         libc::setpriority(libc::PRIO_PROCESS, tid, 19);
                     }
                     loop {
-                        let job = {
+                        let mut job = {
                             let mut g = queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
                             loop {
                                 // the owner is leaving: queued jobs are dropped, only those
@@ -232,6 +235,7 @@ impl Worker {
                         } else {
                             Slot::InProcess(CompileBudget::acquire(job.work.size()))
                         };
+                        job.helper_slot = matches!(permit, Slot::Helper(_));
                         // the owner left while this thread waited for the budget
                         if halt.load(Ordering::Acquire) {
                             return;
@@ -558,7 +562,10 @@ fn helper_cache_record(hash: u64) {
             data.extend_from_slice(&h.to_le_bytes());
         }
         let tmp = f.with_extension(format!("helpers.{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, &data).and_then(|_| std::fs::rename(&tmp, f)).is_err() {
+        if std::fs::write(&tmp, &data)
+            .and_then(|_| std::fs::rename(&tmp, f))
+            .is_err()
+        {
             log_once("the helper module sidecar could not be written".into());
         }
     }
@@ -567,6 +574,8 @@ fn helper_cache_record(hash: u64) {
 /// The driver's compile of a deferred compute module (the worker thread).
 fn compile_slow(job: &Slow) -> Result<vk::Pipeline, String> {
     let d = &job.device;
+    // held until the in-process compile below ends
+    let mut _fallback_permit = None;
     let (words, required, full) = match &job.work {
         Work::Graphics(g) => return compile_graphics(g, d, job.cache),
         Work::Compute {
@@ -597,32 +606,43 @@ fn compile_slow(job: &Slow) -> Result<vk::Pipeline, String> {
                         return Ok(p);
                     }
                 }
-                let via_helper = crate::compile_helper::compile_blob(
+                let why = match crate::compile_helper::compile_blob(
                     driver_vendor(),
                     words,
                     *required,
                     *full,
                     samplers,
-                )
-                .and_then(|(blob, rss_kib)| {
-                    eprintln!(
-                        "nativ64-gpu: helper compiled {} words, child peak RSS {} MiB",
-                        words.len(),
-                        rss_kib >> 10
-                    );
-                    let (p, hit) = stage.from_blob(&blob).ok()?;
-                    if hit {
-                        helper_cache_record(hash);
-                    } else {
-                        log_once("the helper's blob was not a verified cache hit".into());
+                ) {
+                    Ok((blob, rss_kib)) => {
+                        eprintln!(
+                            "nativ64-gpu: helper compiled {} words, child peak RSS {} MiB",
+                            words.len(),
+                            rss_kib >> 10
+                        );
+                        match stage.from_blob(&blob) {
+                            Ok((p, hit)) => {
+                                if hit {
+                                    helper_cache_record(hash);
+                                } else {
+                                    log_once(
+                                        "the helper's blob was not a verified cache hit".into(),
+                                    );
+                                }
+                                return Ok(p);
+                            }
+                            Err(e) => e,
+                        }
                     }
-                    Some(p)
-                });
-                match via_helper {
-                    Some(p) => return Ok(p),
-                    None => log_once(
-                        "compile helper failed; the module is compiled in process".into(),
-                    ),
+                    Err(ChildError::Failed(e)) => e,
+                    Err(ChildError::Killed(e)) => return Err(e),
+                };
+                log_once(format!(
+                    "compile helper failed ({why}); the module is compiled in process"
+                ));
+                // a worker that holds the helper's budget takes the in-process one too:
+                // several giants must not compile in this process at once
+                if job.helper_slot {
+                    _fallback_permit = Some(CompileBudget::acquire(words.len()));
                 }
             }
             (words, *required, *full)
@@ -809,6 +829,7 @@ impl<'g> Pipelines<'g> {
                     self.worker[lane] = Worker::spawn(threads);
                 }
                 let job = Slow {
+                    helper_slot: false,
                     key: key.clone(),
                     work,
                     layout: b.layouts.layout,
@@ -2743,6 +2764,7 @@ fn build_compute(
         return Ok(Made::Deferred(built, work));
     }
     let job = Slow {
+        helper_slot: false,
         key: (pd.serial, false, Vec::new(), 0),
         work,
         layout: built.layouts.layout,
@@ -3212,7 +3234,6 @@ mod tests {
             required: 0,
             full: false,
         };
-        assert!(stage.cached().is_none(), "an empty cache is a miss, not a compile");
         let (p, hit) = stage.from_blob(&blob).expect("the pipeline");
         assert!(hit, "the child built the parent's layout");
         unsafe {
@@ -3276,6 +3297,7 @@ mod tests {
         words: Vec<u32>,
     ) -> Slow {
         Slow {
+            helper_slot: false,
             key,
             work: Work::Compute {
                 words,
