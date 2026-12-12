@@ -146,9 +146,11 @@ pub fn object_blocks(o: &Objects) -> Vec<(usize, usize)> {
 const BUFFER: u32 = 1;
 /// The widest buffer a replay takes whole (a wider one is a description we misread).
 const BUFFER_SPAN_CAP: u64 = 1 << 28;
-/// What all the buffers a replay takes whole may add up to: a captured granule of a huge buffer
-/// must not commit gigabytes of zeros. A buffer past it is refused (and named on stderr).
-const BUFFER_TOTAL_CAP: u64 = 1 << 30;
+/// The address space all the buffers a replay takes whole may add up to; a buffer past it is
+/// refused (and named on stderr). It is not a RAM budget: committing is an `mprotect` of a
+/// `MAP_NORESERVE` mapping, so a page costs nothing until a granule is written to it or the GPU
+/// imports it (imports have their own cap).
+const BUFFER_TOTAL_CAP: u64 = 1 << 36;
 
 /// The ranges `(start, length)` of the buffers of a capture that hold a captured granule: its
 /// buffer resources and the buffer views of memory without a resource object.
@@ -196,6 +198,10 @@ pub fn buffer_spans(
         total += n as u64;
         true
     });
+    eprintln!(
+        "replay: {} buffers taken whole ({total} bytes of address space)",
+        v.len()
+    );
     v
 }
 
@@ -790,6 +796,7 @@ mod tests {
     use super::*;
     use crate::capture::objects::ResourceCapture;
     use crate::d3d12::resource::ResourceDesc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
@@ -918,6 +925,7 @@ mod tests {
             layout: 0,
         };
         let n = BUFFER_TOTAL_CAP / one + 2;
+        // descriptions only: nothing is mapped
         let objects = Objects {
             resources: (0..n).map(|i| resource(base + i * one, one)).collect(),
             ..Default::default()
@@ -935,22 +943,64 @@ mod tests {
         .is_empty());
     }
 
-    /// Finds an address range nothing holds now, `len` bytes at a 64 KiB boundary.
-    fn free_range(len: usize) -> usize {
-        // SAFETY: an anonymous mapping, released at once to learn its address.
-        unsafe {
-            let p = libc::mmap(
-                std::ptr::null_mut(),
-                len + GRANULE,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
-                -1,
-                0,
-            );
-            assert_ne!(p, libc::MAP_FAILED);
-            libc::munmap(p, len + GRANULE);
-            (p as usize).next_multiple_of(GRANULE)
+    #[test]
+    fn gigabytes_of_buffers_are_taken_without_becoming_resident() {
+        let _t = TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let one = BUFFER_SPAN_CAP as usize;
+        // 2 GiB, past what an eager commit or the former 1 GiB cap allowed
+        let n = 8;
+        let base = free_range(n * one);
+        let objects = Objects {
+            resources: (0..n)
+                .map(|i| ResourceCapture {
+                    obj: 0,
+                    address: (base + i * one) as u64,
+                    desc: ResourceDesc {
+                        dimension: BUFFER,
+                        width: one as u64,
+                        ..Default::default()
+                    },
+                    layout: 0,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        // one captured granule in each buffer
+        let held: Vec<u64> = (0..n).map(|i| (base + i * one) as u64).collect();
+        let spans = buffer_spans(&objects, held.iter().copied());
+        assert_eq!(spans.len(), n);
+        let plan = plan_ranges(held.iter().map(|&a| (a, 0xffff)), &[], &spans);
+        assert_eq!(plan.commit, vec![(base, n * one)]);
+        reserve(&plan).unwrap();
+        for &a in &held {
+            write_granule(&Granule {
+                addr: a,
+                committed: 0xffff,
+                data: vec![1; GRANULE],
+            });
         }
+        let mut pages = vec![0u8; n * one / PAGE];
+        // SAFETY: one byte per page of a mapped, page-aligned range.
+        let r = unsafe { libc::mincore(base as *mut _, n * one, pages.as_mut_ptr()) };
+        assert_eq!(r, 0);
+        let resident = pages.iter().filter(|&&p| p & 1 != 0).count() * PAGE;
+        // the written granules, rounded up to huge pages at most
+        assert!(resident <= n * (2 << 20), "{resident} bytes resident");
+        // a page nothing wrote reads zero
+        // SAFETY: committed by `reserve`.
+        assert_eq!(unsafe { *((base + one / 2) as *const u8) }, 0);
+        // the other tests look for free ranges in the same process
+        for &(start, _) in &plan.reserve {
+            table::release(start).unwrap();
+        }
+    }
+
+    /// An address range nothing holds, `len` bytes at a 64 KiB boundary: one per call, far
+    /// below where the kernel places mappings (which a range it just released would go back to,
+    /// for the stack of the next test thread), and in the application memory of the sanitizers.
+    fn free_range(len: usize) -> usize {
+        static NEXT: AtomicUsize = AtomicUsize::new(0x7d00_0000_0000);
+        NEXT.fetch_add((len + GRANULE).next_multiple_of(1 << 32), Ordering::Relaxed)
     }
 
     #[test]
