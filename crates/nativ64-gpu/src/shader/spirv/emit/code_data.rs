@@ -529,23 +529,33 @@ pub(super) fn old_value(i: &Inst, a: &(Reg, Src)) -> bool {
 }
 
 /// `i` writes all 32 bits of its VGPRs in each active lane and keeps the old value only in the
-/// lanes EXEC leaves out: a table read (bytes and words zero-extended), an untyped buffer dword
+/// lanes EXEC leaves out: a table read (bytes and words zero-extended), an image read without
+/// D16 or a status word, an untyped buffer dword
 /// load, a single-precision mixed multiply-add, or another vector ALU operation without 16-bit
 /// half, accumulator, lane access or interpolation.
 fn whole_write(i: &Inst) -> bool {
     let n = i.instr.name();
     let lanes_whole = i.instr.dpp.is_none() && i.instr.sdwa.is_none();
     is_table_read(i)
+        // full dwords (no D16 packing, no status word appended)
+        || i.instr.enc == Enc::Mimg
+            && !(i.instr.img.d16 || i.instr.img.tfe || i.instr.img.lwe)
+            && ["image_sample", "image_load", "image_gather4"]
+                .iter()
+                .any(|p| n.starts_with(p))
         || i.instr.enc == Enc::Mubuf && n.starts_with("buffer_load_dword")
         // its modifiers only select and shape the sources
         || lanes_whole && n == "v_fma_mix_f32"
-        || plain(i)
+        // SDWA with a whole-dword destination writes all of it, whatever its sources select
+        || (plain(i)
+            || i.instr.dpp.is_none() && i.instr.sdwa.is_some_and(|s| s.dst_sel == 6))
             && matches!(i.instr.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3)
+            // a conversion from 16 bits to 32 writes a whole register
             && ![
                 "16", "mac", "mix", "dot", "interp", "movrel", "swap", "lane", "pk_",
             ]
             .iter()
-            .any(|p| n.contains(p))
+            .any(|p| n.replace("v_cvt_f32_f16", "").contains(p))
 }
 
 /// The old value of `reg` below `x`, when `x` was written by a vector instruction under an EXEC
@@ -706,12 +716,85 @@ fn may_hold_code(f: &Func) -> Vec<bool> {
     may
 }
 
+/// Every lane of the mask pair `e` is a lane of `of`: `e` is `of` narrowed by compares and
+/// mask ANDs, or a union or difference of such masks. A pair met again on the way is assumed to hold: each
+/// cycle goes through a loop phi whose other inputs are checked.
+fn lanes_within(f: &Func, e: Exec, of: Exec, seen: &mut Vec<Exec>) -> bool {
+    if e == of || full_exec(of) || e == (Src::Const(0), Src::Const(0)) || seen.contains(&e) {
+        return true;
+    }
+    if seen.len() >= 64 {
+        return false;
+    }
+    let (Src::Val(lo), Src::Val(hi)) = e else {
+        return false;
+    };
+    seen.push(e);
+    let held = match (f.vals[lo.0 as usize].def, f.vals[hi.0 as usize].def) {
+        (ValDef::Phi { block, index }, ValDef::Phi { block: b, index: h }) if b == block => {
+            let phis = &f.blocks[block].phis;
+            phis[index].args.iter().all(|&(pred, lo)| {
+                phis[h].args.iter().any(|&(p, hi)| {
+                    p == pred && lanes_within(f, (restored(f, lo), restored(f, hi)), of, seen)
+                })
+            })
+        }
+        (
+            ValDef::Inst { block, index },
+            ValDef::Inst {
+                block: b,
+                index: h,
+            },
+        ) if (b, h) == (block, index) => {
+            let i = &f.blocks[block].insts[index];
+            let at = |v: Val| i.dsts.iter().position(|d| d.1 == v);
+            let name = i.instr.name();
+            let pair = |n: usize, seen: &mut Vec<Exec>| {
+                i.srcs.get(n).is_some_and(|s| match s[..] {
+                    [lo, hi] => lanes_within(f, (restored(f, lo), restored(f, hi)), of, seen),
+                    _ => false,
+                })
+            };
+            let exec = |seen: &mut Vec<Exec>| {
+                exec_src(f, i).is_some_and(|e| lanes_within(f, e, of, seen))
+            };
+            // the dwords of the new EXEC: the first results of a mask operation, the ones
+            // after the saved EXEC of a `*_saveexec`
+            let first = if name.contains("_saveexec_") { 2 } else { 0 };
+            if i.instr.wave32 {
+                false
+            } else if name.starts_with("v_cmpx_") {
+                exec(seen)
+            } else if (at(lo), at(hi)) != (Some(first), Some(first + 1)) {
+                false
+            } else {
+                match name {
+                    "s_and_b64" => pair(0, seen) || pair(1, seen),
+                    "s_andn2_b64" => pair(0, seen),
+                    "s_or_b64" | "s_xor_b64" => pair(0, seen) && pair(1, seen),
+                    "s_and_saveexec_b64" => exec(seen) || pair(0, seen),
+                    // the source without the old EXEC's lanes
+                    "s_andn2_saveexec_b64" => pair(0, seen),
+                    _ => false,
+                }
+            }
+        }
+        _ => false,
+    };
+    seen.pop();
+    held
+}
+
 /// A discarded inactive value must never be observed after EXEC widens. Follow phi
 /// readers as well: a join can preserve the value until a later vector instruction.
+/// A later whole write covers the value in its own lanes: a reader within that write's
+/// EXEC sees the new value, not the discarded one. The cover is lost across a phi where
+/// its EXEC could be computed again.
 fn discard_old(f: &Func) -> Vec<bool> {
     enum Reader {
         Inst(usize, usize),
-        Phi(Val),
+        Phi(usize, Val),
+        Old(usize, usize, Val),
         Term,
     }
     let mut readers: Vec<Vec<Reader>> = (0..f.vals.len()).map(|_| Vec::new()).collect();
@@ -723,7 +806,7 @@ fn discard_old(f: &Func) -> Vec<bool> {
     for (b, block) in f.blocks.iter().enumerate() {
         for p in &block.phis {
             for (_, s) in &p.args {
-                add(*s, Reader::Phi(p.dst));
+                add(*s, Reader::Phi(b, p.dst));
             }
         }
         for (k, i) in block.insts.iter().enumerate() {
@@ -734,7 +817,7 @@ fn discard_old(f: &Func) -> Vec<bool> {
                 if old_value(i, a) {
                     // A preserved lane can travel through more writes before being read.
                     let dst = i.dsts.iter().find(|d| d.0 == a.0).unwrap().1;
-                    add(a.1, Reader::Phi(dst));
+                    add(a.1, Reader::Old(b, k, dst));
                 } else {
                     add(a.1, Reader::Inst(b, k));
                 }
@@ -746,6 +829,7 @@ fn discard_old(f: &Func) -> Vec<bool> {
             }
         }
     }
+    let inst = |b: usize, k: usize| &f.blocks[b].insts[k];
     f.vals
         .iter()
         .enumerate()
@@ -753,27 +837,51 @@ fn discard_old(f: &Func) -> Vec<bool> {
             let ValDef::Inst { block, index } = info.def else {
                 return false;
             };
-            let produced = exec_src(f, &f.blocks[block].insts[index]);
-            let mut pending = vec![Val(n as u32)];
+            let produced = exec_src(f, inst(block, index));
+            // the values that may hold a discarded lane, with the writes that covered some
+            let mut pending: Vec<(Val, Vec<Exec>)> = vec![(Val(n as u32), Vec::new())];
             let mut k = 0;
-            while let Some(&v) = pending.get(k) {
+            while let Some((v, covers)) = pending.get(k).cloned() {
                 k += 1;
-                if k > 64 {
+                if k > 256 {
                     return false;
                 }
                 for reader in &readers[v.0 as usize] {
-                    match *reader {
+                    let next = match *reader {
                         Reader::Inst(b, k) => {
-                            if !lineage(f, exec_src(f, &f.blocks[b].insts[k])).within(produced) {
+                            let ex = lineage(f, exec_src(f, inst(b, k)));
+                            let read = exec_src(f, inst(b, k));
+                            if !ex.within(produced)
+                                && !covers.iter().chain(&produced).any(|&c| {
+                                    ex.within(Some(c))
+                                        || read.is_some_and(|e| {
+                                            lanes_within(f, e, c, &mut Vec::new())
+                                        })
+                                })
+                            {
                                 return false;
                             }
+                            continue;
                         }
-                        Reader::Phi(v) => {
-                            if !pending.contains(&v) {
-                                pending.push(v);
+                        Reader::Phi(b, v) => {
+                            let mut kept = covers.clone();
+                            kept.retain(|&c| settled(f, c, b));
+                            (v, kept)
+                        }
+                        Reader::Old(b, k, v) => {
+                            let i = inst(b, k);
+                            let mut kept = covers.clone();
+                            if let Some(e) = exec_src(f, i).filter(|_| whole_write(i)) {
+                                if !kept.contains(&e) {
+                                    kept.push(e);
+                                }
                             }
+                            (v, kept)
                         }
                         Reader::Term => return false,
+                    };
+                    if !pending.contains(&next) {
+                        pending.push(next);
                     }
                 }
             }
@@ -799,7 +907,19 @@ fn exec_src(f: &Func, i: &Inst) -> Option<Exec> {
 /// The value a mask dword is equal to by copies: `s_mov`, the dwords a `*_saveexec` saves,
 /// and phis whose every input is one value through those. The definition of the result
 /// dominates the source's, so it cannot be computed again while the source is live.
-fn restored(f: &Func, s: Src) -> Src {
+fn restored(f: &Func, mut s: Src) -> Src {
+    // Copies first, so that a value and its saved copy resolve alike even when the walk
+    // below stops at a phi whose inputs differ. The source dominates the copy.
+    for _ in 0..64 {
+        let Src::Val(v) = s else { break };
+        let ValDef::Inst { block, index } = f.vals[v.0 as usize].def else {
+            break;
+        };
+        match copied(&f.blocks[block].insts[index], v) {
+            Some(y) => s = y,
+            None => break,
+        }
+    }
     // every value met through copies and phis, each once: they equal the one source behind them
     let mut seen = [s; 64];
     let (mut len, mut k) = (1, 0);

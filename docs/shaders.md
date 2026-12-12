@@ -1410,9 +1410,16 @@ every lane the address was written for. The lanes left out then never held the a
 they hold the value the register had before the address was written. The proof and the
 emitter read that older value for them, following back through such writes. This only
 applies when the overwrite writes whole 32-bit registers in its active lanes: a table read,
-an untyped buffer dword load, `v_fma_mix_f32`, or another vector ALU operation without
-16-bit halves, accumulators, lane access or interpolation. A narrower EXEC or a partial write stays refused, because lanes that held
+an image read without D16 or a status word, an untyped buffer dword load, `v_fma_mix_f32`,
+or another vector ALU operation without 16-bit destinations (SDWA only with a dword
+destination), accumulators, lane access or interpolation. A narrower EXEC or a partial write stays refused, because lanes that held
 the address would keep it.
+
+A lane that keeps the address is harmless when a later whole write covers it before any
+read: a reader whose EXEC is within that write's sees the new value. EXEC inclusion follows
+`v_cmpx`, `s_and` / `s_andn2` / `s_or` / `s_xor` of masks, `*_saveexec` and loop phis. The
+cover is dropped across a phi where its EXEC could be computed again. This is the usual
+case of a table address in a loop body whose register is reused by the next trip.
 
 The older value may sit behind phis: a loop that reads the table into the address
 registers and rebuilds the address at the end of each trip. The walk then follows every

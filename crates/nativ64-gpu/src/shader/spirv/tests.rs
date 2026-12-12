@@ -1928,6 +1928,59 @@ fn pc_relative_global_loads_overwrite_the_address_under_its_own_exec() {
     }
 }
 
+/// A table address built under a narrower EXEC, overwritten by a number under `cover`, then
+/// read under `read`: the address is gone from every lane of the later writes' EXEC.
+fn pc_covered(narrow: &[&'static str], over: &'static str, read: &[&'static str]) -> Func {
+    let lines = [
+        &["[w64] s_mov_b64 s[12:13], exec"][..],
+        &PC_LANE_INDEX[..2],
+        narrow,
+        &PC_LANE_INDEX[3..],
+        &[PC_LANE_CARRY, "[w64] global_load_dword v5, v[5:6], off"],
+        &["[w64] s_mov_b64 exec, s[12:13]", over],
+        read,
+        &["[w64] v_mov_b32 v8, v6"],
+    ]
+    .concat();
+    pc_func(&lines, &[], 9)
+}
+
+#[test]
+fn pc_relative_global_loads_drop_old_code_lanes_a_later_write_covers() {
+    let narrow = [PC_LANE_INDEX[2]];
+    let f = pc_covered(&narrow, "[w64] v_cvt_f32_u32 v6, s8", &[]);
+    let p = translate(&f, &structure(&f).unwrap()).unwrap();
+    validate(&p.words);
+    on_gpu(
+        &runner(&p),
+        &p,
+        &[],
+        &[(Reg::S(8), 3)],
+        &[((Reg::V(8), false), 3.0f32.to_bits())].into(),
+    );
+    // the read under a mask ANDed with the covering EXEC
+    let f = pc_covered(
+        &narrow,
+        "[w64] v_cvt_f32_u32 v6, s8",
+        &[
+            "[w64] v_cmp_ne_u32 vcc, 0, v2",
+            "[w64] s_and_saveexec_b64 s[2:3], vcc",
+        ],
+    );
+    module_of(&f).unwrap();
+    // a write narrower than the reader leaves lanes 4 to 8 holding the address
+    let f = pc_covered(
+        &narrow,
+        "[w64] v_cmpx_gt_i32 4, v2",
+        &[
+            "[w64] v_cvt_f32_u32 v6, s8",
+            "[w64] s_mov_b64 exec, s[12:13]",
+        ],
+    );
+    let e = module_of(&f).expect_err("REFUSED: the address is visible");
+    assert!(e.to_string().contains("PC-relative"), "{e}");
+}
+
 /// A per-lane table address built before a loop and rebuilt at the end of each trip, which the
 /// table read at the loop's head overwrites: the lanes EXEC leaves out never held it, on any
 /// trip, so the old value of the read reaches back through the address phi to the register's
