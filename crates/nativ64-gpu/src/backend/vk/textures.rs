@@ -2754,11 +2754,12 @@ pub(super) mod tests {
             .views
             .keys()
             .any(|k| k[0] == vk::ImageViewType::TYPE_2D.as_raw() as u32));
-        // the shader samples at (0.5, 0.5): texel 7 of 16 — a 1D view reads its own linear
-        // texels, not a null view's zeros
+        // the shader samples at (0.5, 0.5), the edge between texels 7 and 8 of 16, where drivers
+        // round either way (lavapipe 26.2 reads 8) — a 1D view reads its own linear texels, not
+        // a null view's zeros
         let r = b.read_back(target).unwrap();
         assert!(
-            all_pixels(&r, [7, 0, 0, 255]),
+            all_pixels(&r, [7, 0, 0, 255]) || all_pixels(&r, [8, 0, 0, 255]),
             "a 1D view samples its own texels: {:?}",
             pixel(&r, 3, 3)
         );
