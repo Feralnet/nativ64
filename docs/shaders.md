@@ -610,7 +610,11 @@ operations in `spirv/emit.rs` and `spirv/emit/stage.rs`):
   variable of its own. The old value of a VGPR that is written in every lane is not a read, so
   a later section may reuse the temporaries. Anything else refuses the whole section. The DPP
   row rotate direction is **[unverified]** (reductions and scans do not depend on it as far as
-  the corpus shows). Float sums take the host's order.
+  the corpus shows). f32 sums take the host's order.
+  A half sum (`v_add_f16`, low halves, no `op_sel`) is never the host's: the console's tree is
+  kept and emitted addition by addition, rounded as the console rounds, from the subgroup's
+  lanes when it is as wide as the wave, else through shared memory in converged flow. Only a
+  full reduction into an SGPR whose readers take its low half is accepted.
 - **Quad operations** (item 6). `ds_swizzle_b32` in quad mode (or bitmask mode that leaves the
   bits above the quad alone), DPP `quad_perm` and a `dpp8` that is the same in both quads:
   `QuadBroadcast`, `QuadSwap`, or a select over broadcasts on the host lane's low two bits.

@@ -34,8 +34,8 @@ use crate::shader::io::StageIo;
 use crate::shader::ir::{Func, Inst, Reg, Src, Term, Val};
 use crate::shader::resource::{RootPointer, SamplerDesc, Translated};
 use crate::shader::structure::{
-    quad_lane_suffices, BrKind, BranchKind, ExecClass, Guard, LaneUse, Node, Scan, Structured,
-    Target, WaveOp,
+    quad_lane_suffices, BrKind, BranchKind, ExecClass, Guard, LaneUse, Node, OrderedNode,
+    OrderedReduction, Scan, Structured, Target, WaveOp,
 };
 
 /// Why a program does not translate.
@@ -326,6 +326,8 @@ impl Gen {
         let (code, float) = match op {
             WaveOp::IAdd => (Op::GroupNonUniformIAdd, false),
             WaveOp::FAdd => (Op::GroupNonUniformFAdd, true),
+            // only ever the console's tree (`Tr::half_tree`)
+            WaveOp::FAdd16 => unreachable!("a half reduction has no group operation"),
             WaveOp::UMin => (Op::GroupNonUniformUMin, false),
             WaveOp::UMax => (Op::GroupNonUniformUMax, false),
             // the signed operations read their operands as signed whatever the type says
@@ -1552,10 +1554,12 @@ impl Tr<'_> {
                     let tu = self.g.t_u32();
                     let x = self.g.load(tu, self.leaves[&leaf]);
                     let ordered = self.s.ordered_reductions.get(&i.instr.at).cloned();
-                    let r = if let Some(tree) =
+                    let r = if op == WaveOp::FAdd16 {
+                        self.half_tree(i, ordered.as_ref(), x)?
+                    } else if let Some(tree) =
                         ordered.filter(|_| self.s.exchange.contains(&i.instr.at))
                     {
-                        self.exchange_ordered(op, &tree, x)?
+                        self.exchange_ordered(i, op, &tree, x)?
                     } else if self.s.cooperative || self.s.exchange.contains(&i.instr.at) {
                         self.exchange_group(op, scan, x)?
                     } else if self.s.vote_width != 0 && scan == Scan::Reduce && op.idempotent() {
@@ -2393,6 +2397,58 @@ impl Tr<'_> {
     /// from an inactive lane (a partly filled subgroup, helper lanes) is undefined, so
     /// the partner counts only when its bit is set in the ballot of the active lanes;
     /// otherwise `x` stays, which an idempotent `op` does not mind.
+    /// A half-float reduction as the console adds it, lane by lane along `tree`: through
+    /// shared memory on a narrower subgroup, else from each console lane of this one.
+    fn half_tree(&mut self, i: &Inst, tree: Option<&OrderedReduction>, x: u32) -> R<u32> {
+        let Some(tree) = tree else {
+            return bad("a half reduction whose tree is not proved");
+        };
+        if self.s.exchange.contains(&i.instr.at) {
+            return self.exchange_ordered(i, WaveOp::FAdd16, tree, x);
+        }
+        if self.s.cooperative || self.s.vote_width != 0 {
+            return bad("a half reduction across two host subgroups");
+        }
+        let Some(me) = self.lane_index(false)? else {
+            return bad("a lane read in a vertex or pixel program");
+        };
+        let mut values: Vec<u32> = Vec::with_capacity(tree.nodes.len());
+        let mut lanes: HashMap<u8, u32> = HashMap::default();
+        for node in &tree.nodes {
+            let value = match *node {
+                OrderedNode::Lane(lane) => match lanes.get(&lane) {
+                    Some(&v) => v,
+                    None => {
+                        let want = self.g.k(u32::from(lane));
+                        let (tb, zero) = (self.g.t_bool(), self.g.k(0));
+                        let is = self.g.op(Op::IEqual, tb, &[me, want]);
+                        let mine = self.g.select(is, x, zero);
+                        let v = self.g.group_op(WaveOp::Or, Scan::Reduce, mine);
+                        lanes.insert(lane, v);
+                        v
+                    }
+                },
+                OrderedNode::Constant(c) => self.g.k(c),
+                OrderedNode::Apply(a, b) => self.half_add(i, values[a], values[b]),
+            };
+            values.push(value);
+        }
+        Ok(values[tree.root])
+    }
+
+    fn half_add(&mut self, i: &Inst, x: u32, y: u32) -> u32 {
+        let ctx = Ctx {
+            inst: i,
+            srcs: Vec::new(),
+            imps: Vec::new(),
+            dst_mask: Vec::new(),
+            active: None,
+            lane: None,
+            wave: Wave::None,
+        };
+        alu::half_add(&mut self.g, &ctx, x, y)
+    }
+
     fn half_reduce(&mut self, op: WaveOp, x: u32) -> u32 {
         let id = self.subgroup_id();
         let t = self.g.kb(true);

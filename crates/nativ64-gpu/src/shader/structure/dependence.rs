@@ -592,7 +592,10 @@ fn exchangeable(f: &Func, s: &Structured, inst: &Inst, u: LaneUse) -> bool {
         && ((inst.srcs[0].len() == 2 && super::uniform::canonical_mask_at(f, m, inst, 0))
             || super::uniform::mask_count_half(f, m, inst, false).is_some()))
         || matches!(u, LaneUse::WaveOut { op, .. }
-            if !matches!(op, WaveOp::FAdd | WaveOp::FMin | WaveOp::FMax)
+            if !matches!(
+                op,
+                WaveOp::FAdd | WaveOp::FAdd16 | WaveOp::FMin | WaveOp::FMax
+            )
                 || s.ordered_reductions.contains_key(&inst.instr.at))
 }
 

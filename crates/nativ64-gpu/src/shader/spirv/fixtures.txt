@@ -2781,3 +2781,13 @@ f4020a7e	v_mov_b32 v5, 2.0
 010c0c50	[w64] v_add_co_ci_u32 v6, vcc, s1, v6, vcc
 02c40280	[w64] s_add_u32 s2, s2, -4
 03c10382	[w64] s_addc_u32 s3, s3, -1
+e902026401c154de	[w64] v_add_f16_dpp v1, v1, v1 dpp8:[1,0,3,2,5,4,7,6]
+e902026401126093	[w64] v_add_f16_dpp v1, v1, v1 dpp8:[2,2,0,0,6,6,4,4]
+e902026401240900	[w64] v_add_f16_dpp v1, v1, v1 dpp8:[4,4,4,4,0,0,0,0]
+fa020264014009ff	[w64] v_add_f16_dpp v1, v1, v1 row_mirror row_mask:0xf bank_mask:0xf bound_ctrl:1
+02030264	[w64] v_add_f16_e32 v1, v2, v1
+070060d701410102	[w64] v_readlane_b32 s7, v1, 32
+07020264	[w64] v_add_f16_e32 v1, s7, v1
+07060664	[w64] v_add_f16_e32 v3, s7, v3
+020078d701010102	[w64] v_permlanex16_b32 v2, v1, 0, 0
+0702067e	[w64] v_mov_b32_e32 v3, s7

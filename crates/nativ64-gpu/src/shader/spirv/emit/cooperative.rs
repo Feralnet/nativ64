@@ -15,6 +15,7 @@ impl Tr<'_> {
     /// No algebraic identity or reassociation is used, including for signed zero.
     pub(super) fn exchange_ordered(
         &mut self,
+        i: &crate::shader::ir::Inst,
         op: WaveOp,
         tree: &crate::shader::structure::OrderedReduction,
         x: u32,
@@ -50,6 +51,7 @@ impl Tr<'_> {
                         values[b],
                         op == WaveOp::FMax,
                     ),
+                    WaveOp::FAdd16 => self.half_add(i, values[a], values[b]),
                     _ => return bad("an ordered reduction with an unproved operation"),
                 },
             };

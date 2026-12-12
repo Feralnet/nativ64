@@ -276,7 +276,7 @@ fn lane_inst(
 
 fn identity(op: WaveOp) -> u32 {
     match op {
-        WaveOp::IAdd | WaveOp::FAdd | WaveOp::UMax | WaveOp::Or | WaveOp::Xor => 0,
+        WaveOp::IAdd | WaveOp::FAdd | WaveOp::FAdd16 | WaveOp::UMax | WaveOp::Or | WaveOp::Xor => 0,
         WaveOp::UMin | WaveOp::And => u32::MAX,
         WaveOp::SMin => i32::MAX as u32,
         WaveOp::SMax => i32::MIN as u32,
@@ -300,6 +300,8 @@ fn group_step(op: WaveOp, a: u32, b: u32) -> u32 {
         WaveOp::And => a & b,
         WaveOp::Or => a | b,
         WaveOp::Xor => a ^ b,
+        // only the console's tree
+        WaveOp::FAdd16 => unreachable!("a half reduction has no group operation"),
     }
 }
 
@@ -391,8 +393,10 @@ fn interp_wave(
                             })
                             .collect();
                         sources.sort_by_key(|&(lane, _)| lane);
-                        let r = if let Some(tree) =
-                            s.ordered_reductions.get(&i.instr.at).filter(|_| exchange)
+                        let r = if let Some(tree) = s
+                            .ordered_reductions
+                            .get(&i.instr.at)
+                            .filter(|_| exchange || op == WaveOp::FAdd16)
                         {
                             use crate::shader::structure::OrderedNode;
                             let mut values = Vec::new();
@@ -413,6 +417,21 @@ fn interp_wave(
                                                 values[a],
                                                 values[b],
                                                 op == WaveOp::FMax,
+                                            )
+                                        } else if op == WaveOp::FAdd16 {
+                                            let ctx = super::alu::Ctx::<Cpu> {
+                                                inst: i,
+                                                srcs: Vec::new(),
+                                                imps: Vec::new(),
+                                                dst_mask: Vec::new(),
+                                                active: None,
+                                                lane: None,
+                                                wave: super::alu::Wave::None,
+                                            };
+                                            let mut cpu = Cpu::default();
+                                            super::alu::Backend::set_mode(&mut cpu, f.mode);
+                                            super::alu::half_add(
+                                                &mut cpu, &ctx, values[a], values[b],
                                             )
                                         } else {
                                             group_step(op, values[a], values[b])

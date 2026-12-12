@@ -739,13 +739,9 @@ fn lanes_within(f: &Func, e: Exec, of: Exec, seen: &mut Vec<Exec>) -> bool {
                 })
             })
         }
-        (
-            ValDef::Inst { block, index },
-            ValDef::Inst {
-                block: b,
-                index: h,
-            },
-        ) if (b, h) == (block, index) => {
+        (ValDef::Inst { block, index }, ValDef::Inst { block: b, index: h })
+            if (b, h) == (block, index) =>
+        {
             let i = &f.blocks[block].insts[index];
             let at = |v: Val| i.dsts.iter().position(|d| d.1 == v);
             let name = i.instr.name();
@@ -755,9 +751,8 @@ fn lanes_within(f: &Func, e: Exec, of: Exec, seen: &mut Vec<Exec>) -> bool {
                     _ => false,
                 })
             };
-            let exec = |seen: &mut Vec<Exec>| {
-                exec_src(f, i).is_some_and(|e| lanes_within(f, e, of, seen))
-            };
+            let exec =
+                |seen: &mut Vec<Exec>| exec_src(f, i).is_some_and(|e| lanes_within(f, e, of, seen));
             // the dwords of the new EXEC: the first results of a mask operation, the ones
             // after the saved EXEC of a `*_saveexec`
             let first = if name.contains("_saveexec_") { 2 } else { 0 };
@@ -854,9 +849,8 @@ fn discard_old(f: &Func) -> Vec<bool> {
                             if !ex.within(produced)
                                 && !covers.iter().chain(&produced).any(|&c| {
                                     ex.within(Some(c))
-                                        || read.is_some_and(|e| {
-                                            lanes_within(f, e, c, &mut Vec::new())
-                                        })
+                                        || read
+                                            .is_some_and(|e| lanes_within(f, e, c, &mut Vec::new()))
                                 })
                             {
                                 return false;

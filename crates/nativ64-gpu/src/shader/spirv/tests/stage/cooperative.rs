@@ -431,3 +431,146 @@ fn cooperative_wave64_compaction_rank_runs_on_64_lane_subgroups() {
         );
     }
 }
+
+/// A wave sum of halves as the console compiler lowers it (DPP8 and DPP16 steps, the two
+/// rows by `v_permlanex16`, the two halves of the wave by `v_readlane`).
+fn half_sum_section() -> Vec<String> {
+    let step = |ctrl: &str| format!("[w64] v_add_f16_dpp v1, v1, v1 {ctrl}");
+    vec![
+        "[w64] s_or_saveexec_b64 s[4:5], -1".into(),
+        "[w64] v_cndmask_b32_e64 v1, 0, v0, s[4:5]".into(),
+        step("dpp8:[1,0,3,2,5,4,7,6]"),
+        step("dpp8:[2,2,0,0,6,6,4,4]"),
+        step("dpp8:[4,4,4,4,0,0,0,0]"),
+        step("row_mirror row_mask:0xf bank_mask:0xf bound_ctrl:1"),
+        "[w64] v_permlanex16_b32 v2, v1, 0, 0".into(),
+        "[w64] v_add_f16_e32 v1, v2, v1".into(),
+        "[w64] v_readlane_b32 s7, v1, 32".into(),
+        "[w64] v_add_f16_e32 v1, s7, v1".into(),
+        "[w64] v_readlane_b32 s7, v1, 0".into(),
+        "[w64] s_mov_b64 exec, s[4:5]".into(),
+        "[w64] v_add_f16_e32 v3, s7, v3".into(),
+    ]
+}
+
+/// A positive normal f32 rounded to the nearest half (ties to even), as f16 bits.
+fn half_of(x: f32) -> u32 {
+    let b = x.to_bits();
+    let b = (b + 0x0fff + (b >> 13 & 1)) & !0x1fff;
+    ((b >> 23) - 112) << 10 | (b >> 13 & 0x3ff)
+}
+
+#[test]
+fn half_wave_sums_round_at_every_console_step() {
+    // 2048 + 1 is not a half: the order of the additions shows in the result
+    let value = |l: u32| if l.is_multiple_of(64) { 2048.0f32 } else { 1.0 };
+    let lines = half_sum_section();
+    let lines: Vec<_> = lines.iter().map(String::as_str).collect();
+    let (f, mut s) = wave_ok(&lines);
+    let p = cs_blob(&lines, &CsSpec::new(0, [128, 1, 1]));
+    crate::shader::io::prepare_stage_wave(&f, &mut s, 32, p.record().unwrap()).unwrap();
+    assert!(!s.ordered_reductions.is_empty());
+    let probe = translate_wave(&f, &s, 128).unwrap();
+    validate(&probe.words);
+    let get16 = |h: u32| {
+        let (e, m) = (h >> 10 & 31, h & 0x3ff);
+        f32::from_bits((e + 112) << 23 | m << 13)
+    };
+    let add = |a: f32, b: f32| get16(half_of(a + b));
+    // the wave as the section adds it: groups of 8, rows of 16, halves of 32, then both
+    let mut x: Vec<f32> = (0..64).map(value).collect();
+    for sel in [
+        [1, 0, 3, 2, 5, 4, 7, 6],
+        [2, 2, 0, 0, 6, 6, 4, 4],
+        [4, 4, 4, 4, 0, 0, 0, 0],
+    ] {
+        x = (0..64)
+            .map(|l| add(x[(l & !7) + sel[l & 7]], x[l]))
+            .collect();
+    }
+    x = (0..64)
+        .map(|l| add(x[(l & !15) + 15 - (l & 15)], x[l]))
+        .collect();
+    x = (0..64).map(|l| add(x[(l >> 4 ^ 1) << 4], x[l])).collect();
+    x = (0..64).map(|l| add(x[32], x[l])).collect();
+    let want = half_of(x[0]);
+    assert_ne!(x[0], 2048.0 + 63.0, "the sum must depend on the order");
+    let input = |l: u32| half_of(value(l));
+    for out in lock(&f, &s, 128, 32, |l| vec![(V0, input(l)), (V3, 0)]) {
+        assert_eq!(get(&out, Reg::V(3)) & 0xffff, want);
+    }
+    // on a subgroup as wide as the wave the tree reads the lanes of the subgroup itself
+    let mut wide = structure(&f).unwrap();
+    crate::shader::io::prepare_stage_wave(&f, &mut wide, 64, p.record().unwrap()).unwrap();
+    assert!(wide.exchange.is_empty() && !wide.ordered_reductions.is_empty());
+    let native = translate_wave(&f, &wide, 128).unwrap();
+    validate(&native.words);
+    for out in lock(&f, &wide, 128, 64, |l| vec![(V0, input(l)), (V3, 0)]) {
+        assert_eq!(get(&out, Reg::V(3)) & 0xffff, want);
+    }
+    if !gpu::enabled() {
+        return;
+    }
+    let _lock = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = Gpu::new().unwrap();
+    if let Err(e) = gpu.subgroups.full_size(32) {
+        eprintln!("full subgroup32 execution unavailable: {e}");
+        return;
+    }
+    let run = gpu
+        .load_full_wave32(
+            &probe.words,
+            128 * probe.inputs.len(),
+            128 * probe.outputs.len(),
+        )
+        .unwrap();
+    let ins: Vec<_> = (0..128)
+        .flat_map(|l| {
+            probe
+                .inputs
+                .iter()
+                .map(move |reg| if *reg == V0 { input(l) } else { 0 })
+        })
+        .collect();
+    let out = run.go(&ins).unwrap();
+    let at = probe
+        .outputs
+        .iter()
+        .position(|key| *key == (Reg::V(3), false))
+        .unwrap();
+    for lane in 0..128 {
+        assert_eq!(
+            out[lane * probe.outputs.len() + at] & 0xffff,
+            want,
+            "{lane}"
+        );
+    }
+    let at64 = native
+        .outputs
+        .iter()
+        .position(|key| *key == (Reg::V(3), false))
+        .unwrap();
+    if gpu.subgroups.full_size(64).is_ok() {
+        let run = gpu
+            .load_full_wave64(
+                &native.words,
+                128 * native.inputs.len(),
+                128 * native.outputs.len(),
+            )
+            .unwrap();
+        let ins: Vec<_> = (0..128)
+            .flat_map(|l| {
+                native
+                    .inputs
+                    .iter()
+                    .map(move |reg| if *reg == V0 { input(l) } else { 0 })
+            })
+            .collect();
+        let out = run.go(&ins).unwrap();
+        for lane in 0..128 {
+            assert_eq!(out[lane * native.outputs.len() + at64] & 0xffff, want);
+        }
+    } else {
+        eprintln!("full subgroup64 execution unavailable");
+    }
+}

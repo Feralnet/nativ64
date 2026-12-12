@@ -24,6 +24,8 @@ pub use ordered::{ordered_reduction, OrderedNode, OrderedReduction};
 pub enum WaveOp {
     IAdd,
     FAdd,
+    /// Half floats, in the low halves: only as the exact console tree (`OrderedReduction`).
+    FAdd16,
     UMin,
     UMax,
     SMin,
@@ -40,6 +42,7 @@ impl WaveOp {
         Some(match name {
             "v_add_nc_u32" | "v_add_u32" => Self::IAdd,
             "v_add_f32" => Self::FAdd,
+            "v_add_f16" => Self::FAdd16,
             "v_min_u32" => Self::UMin,
             "v_max_u32" => Self::UMax,
             "v_min_i32" => Self::SMin,
@@ -55,14 +58,14 @@ impl WaveOp {
 
     /// Combining a lane with itself changes nothing.
     pub fn idempotent(self) -> bool {
-        !matches!(self, Self::IAdd | Self::FAdd | Self::Xor)
+        !matches!(self, Self::IAdd | Self::FAdd | Self::FAdd16 | Self::Xor)
     }
 
     /// The operand that changes nothing, and what a lane the DPP reads out of range gives
     /// with `bound_ctrl` (0).
     fn identity(self) -> u32 {
         match self {
-            Self::IAdd | Self::FAdd | Self::UMax | Self::Or | Self::Xor => 0,
+            Self::IAdd | Self::FAdd | Self::FAdd16 | Self::UMax | Self::Or | Self::Xor => 0,
             Self::UMin | Self::And => u32::MAX,
             Self::SMin => i32::MAX as u32,
             Self::SMax => i32::MIN as u32,
@@ -547,6 +550,10 @@ fn section(
                 skipped.push(idx);
                 continue;
             }
+            // no half selection: the halves added are the low ones
+            if name == "v_add_f16" && (i.instr.mods.opsel != 0 || i.instr.mods.opsel_hi != 0) {
+                return None;
+            }
             let op = if name == "v_mov_b32" || name == "v_mov_b32_e32" {
                 None
             } else {
@@ -609,6 +616,15 @@ fn section(
         let u = if !outside.is_empty() {
             let (op, scan, leaf) =
                 classify(&sim.st[&v], sim.full()).or_else(|| reduced_lanes(&sim, v, &outside))?;
+            // a half sum is one value (its tree is not a scan's), and only a scalar whose
+            // readers take its low half: the upper one is not the sum's
+            if op == WaveOp::FAdd16
+                && (scan != Scan::Reduce
+                    || !matches!(i.dsts.first()?.0, Reg::S(_))
+                    || !outside.iter().all(|x| reads_low_half(f, v, x)))
+            {
+                return None;
+            }
             // the emitter keeps the leaf's value from its definition: it has to be in the
             // section, before this instruction
             let here = |d: &Inst| d.dsts.iter().any(|(_, x)| *x == leaf);
@@ -622,6 +638,21 @@ fn section(
         uses.insert(i.instr.at, u);
     }
     Some(uses)
+}
+
+/// `read` is a half-float operation taking the low half of `v`.
+fn reads_low_half(f: &Func, v: Val, &(bi, k): &(BlockId, usize)) -> bool {
+    let Some(i) = f.blocks[bi].insts.get(k).filter(|_| k != usize::MAX) else {
+        return false;
+    };
+    let n = i.instr.name();
+    matches!(
+        n,
+        "v_add_f16" | "v_sub_f16" | "v_mul_f16" | "v_fma_f16" | "v_max_f16" | "v_min_f16"
+    ) && i.instr.sdwa.is_none()
+        && i.instr.dpp.is_none()
+        && i.instr.mods.opsel == 0
+        && i.srcs.iter().flatten().any(|s| *s == Src::Val(v))
 }
 
 /// True when `read` of `v` (outside the section) is an instruction of another section that only

@@ -699,6 +699,22 @@ pub fn exec<K: Backend>(b: &mut K, c: &Ctx<K>) -> Result<Vec<Opd<K>>, Unsupporte
     x.finish(res)
 }
 
+/// `v_add_f16` of the low halves of two dwords under MODE, for a reduction's tree: the sum
+/// in the low half.
+pub(super) fn half_add<K: Backend>(b: &mut K, c: &Ctx<K>, x: K::V, y: K::V) -> K::V {
+    let mut s = X {
+        b,
+        c,
+        i: &c.inst.instr,
+        name: c.inst.instr.name(),
+        mods: Mods::default(),
+    };
+    let x = s.half_input(x);
+    let y = s.half_input(y);
+    let sum = s.half_sum(x, y);
+    s.half_round(sum)
+}
+
 impl<K: Backend> X<'_, K> {
     fn un(&self) -> Unsupported {
         Unsupported {

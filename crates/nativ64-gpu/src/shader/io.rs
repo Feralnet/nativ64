@@ -1247,15 +1247,21 @@ pub fn prepare_stage_wave(
         StageData::Mesh(m) => Some(u32::from(m.group_lanes)),
         _ => None,
     };
-    if !func.wave32 && subgroup_size == 32 && group_lanes.is_some_and(|n| n % 64 == 0) {
-        for i in func.blocks.iter().flat_map(|b| &b.insts) {
-            if let Some(structure::LaneUse::WaveOut {
-                op:
-                    op @ (structure::WaveOp::FAdd | structure::WaveOp::FMin | structure::WaveOp::FMax),
-                scan: structure::Scan::Reduce,
-                leaf,
-            }) = st.masks.lanes.get(&i.instr.at)
-            {
+    // a float reduction on a narrower host subgroup, and a half one on any (the host has no
+    // exact half reduction), keep the console's tree
+    let narrow = !func.wave32 && subgroup_size == 32 && group_lanes.is_some_and(|n| n % 64 == 0);
+    for i in func.blocks.iter().flat_map(|b| &b.insts) {
+        if let Some(structure::LaneUse::WaveOut {
+            op:
+                op @ (structure::WaveOp::FAdd
+                | structure::WaveOp::FAdd16
+                | structure::WaveOp::FMin
+                | structure::WaveOp::FMax),
+            scan: structure::Scan::Reduce,
+            leaf,
+        }) = st.masks.lanes.get(&i.instr.at)
+        {
+            if narrow || *op == structure::WaveOp::FAdd16 {
                 if let Some(tree) = structure::ordered_reduction(func, i, *op, *leaf) {
                     st.ordered_reductions.insert(i.instr.at, tree);
                 }
@@ -1316,7 +1322,10 @@ pub fn prepare_stage_wave(
             && matches!(
                 st.masks.lanes.get(&i.instr.at),
                 Some(structure::LaneUse::WaveOut {
-                    op: structure::WaveOp::FAdd | structure::WaveOp::FMin | structure::WaveOp::FMax,
+                    op: structure::WaveOp::FAdd
+                        | structure::WaveOp::FAdd16
+                        | structure::WaveOp::FMin
+                        | structure::WaveOp::FMax,
                     ..
                 })
             )
