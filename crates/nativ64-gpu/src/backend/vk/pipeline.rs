@@ -927,6 +927,7 @@ impl<'g> Pipelines<'g> {
                     self.worker[lane] = Worker::spawn(threads);
                 }
                 let job = Slow {
+                    helper_slot: false,
                     key: key.clone(),
                     work,
                     layout: vk::PipelineLayout::null(),
@@ -3249,7 +3250,6 @@ mod tests {
     use super::{join_limit_of, join_within};
     use std::time::{Duration, Instant};
 
-    #[test]
     /// A giant raw compute module is detected from its blob alone, without translating it, so
     /// the replay thread defers it whole instead of stalling the frame on the translation.
     #[test]
