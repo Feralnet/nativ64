@@ -404,6 +404,11 @@ impl Gpu {
         }
     }
 
+    /// The logical device (the out-of-process compile helper builds its pipelines on it).
+    pub fn device(&self) -> &ash::Device {
+        &self.device
+    }
+
     /// The cache to hand to pipeline creations (null: none).
     pub(super) fn pipeline_cache(&self) -> vk::PipelineCache {
         self.cache

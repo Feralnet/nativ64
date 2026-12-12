@@ -6,6 +6,7 @@ compile_error!("nativ64-gpu supports Linux x86_64 only");
 
 pub mod backend;
 pub mod capture;
+pub mod compile_helper;
 pub mod d3d12;
 pub mod d3d12_xs;
 pub mod dx;

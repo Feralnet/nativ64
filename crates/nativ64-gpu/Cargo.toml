@@ -32,3 +32,7 @@ path = "src/bin/nativ64-dxbc.rs"
 [[bin]]
 name = "nativ64-replay"
 path = "src/bin/nativ64-replay.rs"
+
+[[bin]]
+name = "nativ64-compile-helper"
+path = "src/bin/nativ64-compile-helper.rs"

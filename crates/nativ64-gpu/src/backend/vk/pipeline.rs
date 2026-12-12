@@ -51,7 +51,7 @@ use crate::shader::spirv::rect::rectangle_gs;
 use crate::shader::{parse, ParsedShader};
 use ash::vk;
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -416,7 +416,38 @@ fn compile_slow(job: &Slow) -> Result<vk::Pipeline, String> {
             words,
             required,
             full,
-        } => (words, *required, *full),
+        } => {
+            // A module above the helper threshold is compiled by the child process; the
+            // pipeline is re-created here from the child's cache blob (a driver cache hit
+            // costs no JIT and no host memory). Any helper failure falls back to the
+            // in-process compile below.
+            if words.len() > helper_words() && helper_enabled() {
+                let via_helper = crate::compile_helper::compile_blob(
+                    driver_vendor(),
+                    words,
+                    *required,
+                    *full,
+                )
+                .and_then(|blob| {
+                    crate::compile_helper::pipeline_from_blob(
+                        &job.device,
+                        job.layout,
+                        &blob,
+                        words,
+                        *required,
+                        *full,
+                    )
+                    .ok()
+                });
+                match via_helper {
+                    Some(p) => return Ok(p),
+                    None => log_once(
+                        "compile helper failed; the module is compiled in process".into(),
+                    ),
+                }
+            }
+            (words, *required, *full)
+        }
     };
     // SAFETY: the module is destroyed before returning; the pipeline goes to its owner. The
     // device outlives the worker (`Pipelines` joins it before its own drop ends).
@@ -1163,6 +1194,9 @@ const AMD_MODULE_WORDS: usize = GIANT_WORDS;
 static DRIVER_MODULE_WORDS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(MAX_MODULE_WORDS);
 
+/// The vendor of the device in use, recorded with the module cap.
+static DRIVER_VENDOR: AtomicU32 = AtomicU32::new(0);
+
 /// Records the module cap of the device in use (`vendor_id` from its properties).
 /// `NATIV64_MODULE_WORDS` can only lower it: a run that must stay inside a memory cap
 /// refuses the giant modules whose driver compile alone would exceed it.
@@ -1175,6 +1209,36 @@ pub(super) fn set_driver_vendor(vendor_id: u32) {
         cap_of_vendor(vendor_id).min(lowered),
         std::sync::atomic::Ordering::Relaxed,
     );
+    DRIVER_VENDOR.store(vendor_id, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The vendor of the device in use (0 before one is opened).
+fn driver_vendor() -> u32 {
+    DRIVER_VENDOR.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A compute module above this many words (512 KiB) is compiled by the out-of-process
+/// helper when it is enabled: the child process pays the driver compile's host memory, the
+/// parent re-creates the pipeline from the child's cache blob. `NATIV64_COMPILE_HELPER_WORDS`.
+const HELPER_WORDS: usize = 128 * 1024;
+
+fn helper_words() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("NATIV64_COMPILE_HELPER_WORDS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(HELPER_WORDS)
+    })
+}
+
+/// On NVIDIA by default; `NATIV64_COMPILE_HELPER=0` disables it, `=1` forces it on any vendor.
+fn helper_enabled() -> bool {
+    match std::env::var("NATIV64_COMPILE_HELPER").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => driver_vendor() == 0x10DE,
+    }
 }
 
 fn cap_of_vendor(vendor_id: u32) -> usize {
@@ -2866,6 +2930,46 @@ mod tests {
     use super::{CompileBudget, Key, Pipelines, Slow, Work, Worker, QUEUED, TEST_DESTROYS};
     use crate::backend::vk::compute::tests::WRITER;
     use ash::vk;
+
+    /// The out-of-process helper's blob round trip: the child process compiles the module on
+    /// its own device, the parent re-creates the pipeline from the returned cache blob.
+    #[test]
+    fn the_helper_blob_round_trips_into_a_pipeline() {
+        let _changes = gpu_changes_lock();
+        let Some(gpu) = gpu_or_skip() else { return };
+        let words = WRITER.to_vec();
+        // the test binary has no obvious sibling helper bin: name it explicitly
+        let bin = crate::compile_helper::helper_bin_path().expect("the helper bin");
+        assert!(bin.is_file(), "{} missing", bin.display());
+        std::env::set_var("NATIV64_COMPILE_HELPER_BIN", &bin);
+        let blob = crate::compile_helper::compile_blob(super::driver_vendor(), &words, 0, false)
+            .expect("the helper returned a cache blob");
+        assert!(!blob.is_empty());
+        let bindless = test_bindless(&gpu);
+        let p = crate::compile_helper::pipeline_from_blob(
+            &gpu.device,
+            bindless.layout,
+            &blob,
+            &words,
+            0,
+            false,
+        )
+        .expect("the pipeline re-created from the blob");
+        assert_ne!(p, vk::Pipeline::null());
+        unsafe { gpu.device.destroy_pipeline(p, None) };
+    }
+
+    #[test]
+    fn the_helper_threshold_and_switch_parse() {
+        assert_eq!(super::HELPER_WORDS, 131072);
+        if std::env::var_os("NATIV64_COMPILE_HELPER_WORDS").is_none() {
+            assert_eq!(super::helper_words(), 131072);
+        }
+        // without the env var the helper is on exactly on NVIDIA
+        if std::env::var_os("NATIV64_COMPILE_HELPER").is_none() {
+            assert_eq!(super::helper_enabled(), super::driver_vendor() == 0x10DE);
+        }
+    }
 
     /// Queues one compute job in the worker and wakes it.
     fn enqueue(w: &Worker, job: Slow) {

@@ -6,7 +6,7 @@
 
 #[cfg(test)]
 mod bary_tests;
-mod bindless;
+pub(crate) mod bindless;
 mod capture;
 mod composite;
 mod compute;
