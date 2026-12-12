@@ -4259,6 +4259,11 @@ mod tests {
         assert!(pool_full(vk::Result::ERROR_FRAGMENTED_POOL));
         assert!(!pool_full(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY));
         let Some(gpu) = gpu_or_skip() else { return };
+        // lavapipe segfaults inside vkAllocateDescriptorSets on an exhausted pool instead of
+        // returning ERROR_OUT_OF_POOL_MEMORY, so the exhaustion cannot run on a CPU driver.
+        if gpu.name().to_lowercase().contains("llvmpipe") {
+            return;
+        }
         let gpu: &'static Gpu = Box::leak(Box::new(gpu));
         let mut r = DxRender::new(gpu).unwrap();
         // Exhaust the batch's pool with a one-binding layout, then expect a flush request;
