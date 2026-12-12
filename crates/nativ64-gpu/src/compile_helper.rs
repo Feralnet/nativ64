@@ -136,8 +136,10 @@ fn child() -> Option<Child> {
     Some(Child::SameExe)
 }
 
-/// Compiles `words` in a child process and returns its pipeline cache blob.
-pub fn compile_blob(vendor: u32, words: &[u32], required: u32, full: bool) -> Option<Vec<u8>> {
+/// Compiles `words` in a child process and returns its pipeline cache blob with the child's
+/// peak resident memory (KiB, from `wait4`'s `ru_maxrss`): the child's compiler memory dies
+/// with it, and the peak tells how many children the box can run at once.
+pub fn compile_blob(vendor: u32, words: &[u32], required: u32, full: bool) -> Option<(Vec<u8>, i64)> {
     let req = encode_request(&Request {
         vendor,
         required,
@@ -174,23 +176,34 @@ pub fn compile_blob(vendor: u32, words: &[u32], required: u32, full: bool) -> Op
     } // stdin closed: end of request
     let mut out = Vec::new();
     ch.stdout.take()?.read_to_end(&mut out).ok()?;
-    let status = ch.wait().ok()?;
-    if debug {
-        eprintln!(
-            "nativ64-compile-helper: child status {status}, {} bytes out",
-            out.len()
-        );
-    }
-    if !status.success() {
+    // reaped by hand for the rusage: the child's peak RSS
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    let mut st: libc::c_int = 0;
+    let pid = ch.id() as i32;
+    if unsafe { libc::wait4(pid, &mut st, 0, &mut ru) } != pid {
         return None;
     }
-    decode_response(&out).ok()
+    let ok = libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0;
+    if debug {
+        eprintln!(
+            "nativ64-compile-helper: child status {st}, {} bytes out, peak RSS {} MiB",
+            out.len(),
+            ru.ru_maxrss >> 10
+        );
+    }
+    if !ok {
+        return None;
+    }
+    decode_response(&out).ok().map(|b| (b, ru.ru_maxrss))
 }
 
-/// Re-creates the compute pipeline from the child's cache blob on `device` (a driver cache
-/// hit when the blob covers this module), with the parent's real `layout`.
+/// Re-creates the compute pipeline from the child's cache blob, with the parent's real
+/// `layout`. The blob is first merged into `cache` — the parent's persistent pipeline
+/// cache — so the entry is written to the cache file and a later run finds the pipeline
+/// there (no child at all); the creation below is then a driver cache hit.
 pub fn pipeline_from_blob(
     device: &ash::Device,
+    cache: vk::PipelineCache,
     layout: vk::PipelineLayout,
     blob: &[u8],
     words: &[u32],
@@ -198,12 +211,17 @@ pub fn pipeline_from_blob(
     full: bool,
 ) -> Result<vk::Pipeline, String> {
     unsafe {
-        let cache = device
+        let child_cache = device
             .create_pipeline_cache(
                 &vk::PipelineCacheCreateInfo::default().initial_data(blob),
                 None,
             )
             .map_err(|e| format!("vkCreatePipelineCache: {e}"))?;
+        let merged = device.merge_pipeline_caches(cache, &[child_cache]);
+        device.destroy_pipeline_cache(child_cache, None);
+        if let Err(e) = merged {
+            return Err(format!("vkMergePipelineCaches: {e}"));
+        }
         let module = device
             .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None)
             .map_err(|e| format!("vkCreateShaderModule: {e}"))?;
@@ -225,7 +243,6 @@ pub fn pipeline_from_blob(
             .layout(layout);
         let made = device.create_compute_pipelines(cache, &[info], None);
         device.destroy_shader_module(module, None);
-        device.destroy_pipeline_cache(cache, None);
         match made {
             Ok(p) => Ok(p[0]),
             Err((_, e)) => Err(format!("vkCreateComputePipelines: {e}")),

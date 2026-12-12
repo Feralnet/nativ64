@@ -64,6 +64,26 @@ pub(crate) fn file_for(
     Some(base.join("nativ64").join(name).join("pipelines.bin"))
 }
 
+/// The sidecar of the cache file listing (one u64 LE per entry) the module hashes whose
+/// out-of-process helper blob was merged into it: a later run re-creates those pipelines
+/// straight from the cache file, without spawning a child.
+pub(crate) fn helper_module_file() -> Option<PathBuf> {
+    let exe = nativ64::process::main_module().and_then(|m| {
+        Path::new(&m.path)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+    });
+    let file = file_for(
+        std::env::var_os("NATIV64_APP_ID"),
+        exe.as_deref(),
+        std::env::var_os("XDG_CACHE_HOME"),
+        std::env::var_os("HOME"),
+    )?;
+    let mut os = file.into_os_string();
+    os.push(".helpers");
+    Some(PathBuf::from(os))
+}
+
 /// Whether `data` starts with the header of a cache made by this driver for this device
 /// (`VkPipelineCacheHeaderVersionOne`). A driver given anything else starts empty without
 /// saying so.

@@ -225,7 +225,11 @@ impl Worker {
                                 g = queue.wake.wait(g).unwrap_or_else(|e| e.into_inner());
                             }
                         };
-                        let permit = CompileBudget::acquire(job.work.size());
+                        let permit = if helper_bound(&job.work) {
+                            Slot::Helper(HelperBudget::acquire(job.work.size()))
+                        } else {
+                            Slot::InProcess(CompileBudget::acquire(job.work.size()))
+                        };
                         // the owner left while this thread waited for the budget
                         if halt.load(Ordering::Acquire) {
                             return;
@@ -324,6 +328,19 @@ const PREFETCH_WORDS: usize = 16 * 1024; // the whole budget: a prefetch compile
 /// one thread instead of several, so the driver compiles fewer pipelines at once.
 const BURST_BACKLOG: usize = 8;
 
+/// How many threads the giant lane may have (`NATIV64_HELPER_THREADS`, default 3): each takes
+/// a helper child while the helper word budget allows, so the giant modules compile in
+/// parallel instead of one at a time.
+fn helper_threads() -> usize {
+    static T: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *T.get_or_init(|| {
+        std::env::var("NATIV64_HELPER_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(3, |n| n.max(1))
+    })
+}
+
 impl Work {
     /// The module's size in words (graphics: all stages).
     fn size(&self) -> usize {
@@ -407,6 +424,144 @@ impl Drop for Permit {
     }
 }
 
+/// The words of helper children in flight at once (`NATIV64_HELPER_WORDS`, default 6M words,
+/// about three giant modules): each child's driver compile holds its host memory in the
+/// child, which dies with it, so several children may run at once where the in-process
+/// `CompileBudget` lets only one giant through. The child peak RSS measured on nativbox
+/// (31 GB box, 10G run cap, parent anon peak ~3.3 GB) bounds this: three children of a
+/// 1.74M-word module stayed well under the cap.
+struct HelperBudget {
+    inflight: usize,
+    next: u64,
+    serving: u64,
+}
+
+struct HelperPermit(usize);
+
+impl HelperBudget {
+    fn state() -> &'static (Mutex<HelperBudget>, Condvar) {
+        static S: std::sync::OnceLock<(Mutex<HelperBudget>, Condvar)> = std::sync::OnceLock::new();
+        S.get_or_init(|| {
+            let budget = HelperBudget {
+                inflight: 0,
+                next: 0,
+                serving: 0,
+            };
+            (Mutex::new(budget), Condvar::new())
+        })
+    }
+
+    fn limit() -> usize {
+        static L: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *L.get_or_init(|| {
+            std::env::var("NATIV64_HELPER_WORDS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(6 * 1024 * 1024)
+        })
+    }
+
+    fn acquire(words: usize) -> HelperPermit {
+        let (lock, wake) = Self::state();
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let ticket = g.next;
+        g.next += 1;
+        while g.serving != ticket
+            || (g.inflight != 0 && g.inflight.saturating_add(words) > Self::limit())
+        {
+            g = wake.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        g.serving += 1;
+        g.inflight += words;
+        wake.notify_all();
+        HelperPermit(words)
+    }
+}
+
+impl Drop for HelperPermit {
+    fn drop(&mut self) {
+        let (lock, wake) = HelperBudget::state();
+        lock.lock().unwrap_or_else(|e| e.into_inner()).inflight -= self.0;
+        wake.notify_all();
+    }
+}
+
+/// The compile slot a job holds: helper-bound modules take the helper budget (several
+/// children at once), the rest the in-process one. The fields are held for their `Drop`.
+#[allow(dead_code)]
+enum Slot {
+    InProcess(Permit),
+    Helper(HelperPermit),
+}
+
+/// Whether this job's compute module goes to the out-of-process helper.
+fn helper_bound(work: &Work) -> bool {
+    matches!(work, Work::Compute { words, .. } if words.len() > helper_words() && helper_enabled())
+}
+
+/// FNV-1a over the module's words and their count: the sidecar's key of a helper-compiled
+/// module.
+fn module_hash(words: &[u32]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |b: u8| {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for w in words {
+        for b in w.to_le_bytes() {
+            mix(b);
+        }
+    }
+    for b in (words.len() as u64).to_le_bytes() {
+        mix(b);
+    }
+    h
+}
+
+/// The module hashes whose helper blob is in the persistent cache, loaded from the sidecar
+/// file beside `pipelines.bin` (`<file>.helpers`, one u64 LE per line entry).
+fn helper_sidecar() -> &'static Mutex<(HashSet<u64>, Option<std::path::PathBuf>)> {
+    static S: std::sync::OnceLock<Mutex<(HashSet<u64>, Option<std::path::PathBuf>)>> =
+        std::sync::OnceLock::new();
+    S.get_or_init(|| {
+        let file = super::pipecache::helper_module_file();
+        let mut set = HashSet::default();
+        if let Some(f) = &file {
+            if let Ok(data) = std::fs::read(f) {
+                for c in data.chunks_exact(8) {
+                    set.insert(u64::from_le_bytes(c.try_into().unwrap()));
+                }
+            }
+        }
+        Mutex::new((set, file))
+    })
+}
+
+fn helper_cache_contains(hash: u64) -> bool {
+    helper_sidecar()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .0
+        .contains(&hash)
+}
+
+fn helper_cache_record(hash: u64) {
+    let mut g = helper_sidecar().lock().unwrap_or_else(|e| e.into_inner());
+    if !g.0.insert(hash) {
+        return;
+    }
+    if let Some(f) = &g.1 {
+        let mut data = Vec::with_capacity(g.0.len() * 8);
+        for h in &g.0 {
+            data.extend_from_slice(&h.to_le_bytes());
+        }
+        let tmp = f.with_extension("helpers.tmp");
+        if std::fs::write(&tmp, &data).and_then(|_| std::fs::rename(&tmp, f)).is_err() {
+            log_once("the helper module sidecar could not be written".into());
+        }
+    }
+}
+
 /// The driver's compile of a deferred compute module (the worker thread).
 fn compile_slow(job: &Slow) -> Result<vk::Pipeline, String> {
     let d = &job.device;
@@ -422,15 +577,38 @@ fn compile_slow(job: &Slow) -> Result<vk::Pipeline, String> {
             // costs no JIT and no host memory). Any helper failure falls back to the
             // in-process compile below.
             if words.len() > helper_words() && helper_enabled() {
+                let hash = module_hash(words);
+                // a module whose helper blob was merged into the persistent cache is
+                // re-created from that cache alone: a driver cache hit, no child process
+                if helper_cache_contains(hash) {
+                    if let Ok(p) = crate::compile_helper::pipeline_from_blob(
+                        &job.device,
+                        job.cache,
+                        job.layout,
+                        &[],
+                        words,
+                        *required,
+                        *full,
+                    ) {
+                        return Ok(p);
+                    }
+                }
                 let via_helper = crate::compile_helper::compile_blob(
                     driver_vendor(),
                     words,
                     *required,
                     *full,
                 )
-                .and_then(|blob| {
+                .and_then(|(blob, rss_kib)| {
+                    eprintln!(
+                        "nativ64-gpu: helper compiled {} words, child peak RSS {} MiB",
+                        words.len(),
+                        rss_kib >> 10
+                    );
+                    helper_cache_record(hash);
                     crate::compile_helper::pipeline_from_blob(
                         &job.device,
+                        job.cache,
                         job.layout,
                         &blob,
                         words,
@@ -616,11 +794,13 @@ impl<'g> Pipelines<'g> {
                 let n = work.size();
                 let lane = usize::from(n > GIANT_WORDS);
                 if self.worker[lane].is_none() {
-                    // the giants get a thread of their own; the rest share the spare cores,
-                    // but one while a burst is queuing behind them (each driver compile holds
-                    // hundreds of MB of host memory)
-                    let threads = if lane == 1 || QUEUED[0].load(Ordering::Relaxed) > BURST_BACKLOG
-                    {
+                    // the giants get several threads: their modules go to helper children
+                    // bounded by the helper budget, so they compile in parallel; the rest
+                    // share the spare cores, but one while a burst is queuing behind them
+                    // (each driver compile holds hundreds of MB of host memory)
+                    let threads = if lane == 1 {
+                        parallel::workers().min(helper_threads())
+                    } else if QUEUED[0].load(Ordering::Relaxed) > BURST_BACKLOG {
                         1
                     } else {
                         parallel::workers().min(4)
@@ -2942,12 +3122,27 @@ mod tests {
         let bin = crate::compile_helper::helper_bin_path().expect("the helper bin");
         assert!(bin.is_file(), "{} missing", bin.display());
         std::env::set_var("NATIV64_COMPILE_HELPER_BIN", &bin);
-        let blob = crate::compile_helper::compile_blob(super::driver_vendor(), &words, 0, false)
-            .expect("the helper returned a cache blob");
+        let (blob, rss) =
+            crate::compile_helper::compile_blob(super::driver_vendor(), &words, 0, false)
+                .expect("the helper returned a cache blob");
         assert!(!blob.is_empty());
+        assert!(rss > 0, "the child peak RSS was measured");
         let bindless = test_bindless(&gpu);
+        let persisted = gpu.pipeline_cache();
+        let own = unsafe {
+            gpu.device
+                .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
+                .expect("a pipeline cache")
+        };
+        let cache = if persisted == vk::PipelineCache::null() {
+            own
+        } else {
+            unsafe { gpu.device.destroy_pipeline_cache(own, None) };
+            persisted
+        };
         let p = crate::compile_helper::pipeline_from_blob(
             &gpu.device,
+            cache,
             bindless.layout,
             &blob,
             &words,
