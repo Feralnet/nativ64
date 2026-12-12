@@ -388,6 +388,23 @@ impl PipelineData {
     }
 }
 
+/// A compute-only pipeline description for backend tests.
+#[cfg(test)]
+pub fn test_compute(serial: u64, bytes: Vec<u8>) -> PipelineData {
+    PipelineData {
+        bits: 0,
+        console_refs: 0,
+        packet: [0; 8],
+        root: None,
+        stages: vec![Stage {
+            name: "compute",
+            bytes: bytes.into(),
+        }],
+        graphics: None,
+        serial,
+    }
+}
+
 impl Drop for PipelineData {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;

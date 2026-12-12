@@ -99,6 +99,9 @@ pub enum Outcome {
 enum Made {
     Ready(Built),
     Deferred(Built, Work),
+    /// A giant compute module deferred whole (untranslated): the replay thread did not
+    /// translate it, so there is no `Built` yet — the worker returns one.
+    DeferredRaw(Vec<u8>, Arc<BuildEnv>),
 }
 
 /// What the slow compiler makes the pipeline of.
@@ -110,7 +113,22 @@ enum Work {
         /// The static samplers of `layout`'s set 1 (the helper child builds the same).
         samplers: Vec<crate::shader::resource::SamplerDesc>,
     },
+    /// A giant compute module still untranslated: translating it on the replay thread stalls
+    /// the frame for seconds, so the worker translates it too, with the owned `env`, and
+    /// returns the whole `Built`.
+    ComputeRaw {
+        bytes: Vec<u8>,
+        env: Arc<BuildEnv>,
+    },
     Graphics(Box<Gfx>),
+}
+
+/// The owned context a worker needs to translate a module and make its layouts, without the
+/// replay thread's `Bindless`/`SamplerCache`.
+struct BuildEnv {
+    subgroups: super::subgroup::Subgroups,
+    host: crate::shader::spirv::Host,
+    factory: super::bindless::LayoutFactory,
 }
 
 /// A pipeline's key: its serial, whether it is the rectangle-list variant (it has a geometry
@@ -128,10 +146,26 @@ struct Slow {
     cache: vk::PipelineCache,
 }
 
+/// What the slow compiler made: just the pipeline (merged into the pending placeholder), or
+/// the whole `Built` (a giant raw module, whose layouts only the worker knows).
+enum DoneMade {
+    Pipeline(vk::Pipeline),
+    Built(Built),
+}
+
+impl DoneMade {
+    fn pipeline(&self) -> Option<vk::Pipeline> {
+        match self {
+            DoneMade::Pipeline(p) => Some(*p),
+            DoneMade::Built(b) => (b.pipeline != vk::Pipeline::null()).then_some(b.pipeline),
+        }
+    }
+}
+
 /// The slow compiler's answer: the pipeline or the refusal, and the time it took.
 struct Done {
     key: Key,
-    made: Result<vk::Pipeline, String>,
+    made: Result<DoneMade, String>,
     ms: u128,
     /// Words of the module(s) and the process's resident memory growth while it compiled
     /// (KiB; other compiles in flight share it).
@@ -254,20 +288,27 @@ impl Worker {
                         }
                         let t0 = Instant::now();
                         let rss = resident_kib();
-                        let made = compile_slow(&job);
+                        let made = match &job.work {
+                            Work::ComputeRaw { bytes, env } => {
+                                build_raw_compute(&job, bytes, env).map(DoneMade::Built)
+                            }
+                            _ => compile_slow(&job).map(DoneMade::Pipeline),
+                        };
                         let grown = resident_kib() - rss;
                         drop(permit);
                         let ms = t0.elapsed().as_millis();
                         // the owner left while the driver compiled: nobody takes the pipeline
                         // (the device is kept alive for this, see `Gpu::abandon`)
                         if halt.load(Ordering::Acquire) {
-                            if let Ok(p) = made {
-                                #[cfg(test)]
-                                {
-                                    TEST_DESTROYS.fetch_add(1, Ordering::Relaxed);
+                            if let Ok(m) = &made {
+                                if let Some(p) = m.pipeline() {
+                                    #[cfg(test)]
+                                    {
+                                        TEST_DESTROYS.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    // SAFETY: made just now on this device, never handed out.
+                                    unsafe { job.device.destroy_pipeline(p, None) };
                                 }
-                                // SAFETY: made just now on this device, never handed out.
-                                unsafe { job.device.destroy_pipeline(p, None) };
                             }
                             return;
                         }
@@ -352,6 +393,7 @@ impl Work {
     fn size(&self) -> usize {
         match self {
             Work::Compute { words, .. } => words.len(),
+            Work::ComputeRaw { bytes, .. } => bytes.len() / 4,
             Work::Graphics(g) => {
                 g.vs.len()
                     + g.ps.as_ref().map_or(0, Vec::len)
@@ -502,7 +544,15 @@ enum Slot {
 
 /// Whether this job's compute module goes to the out-of-process helper.
 fn helper_bound(work: &Work) -> bool {
-    matches!(work, Work::Compute { words, .. } if words.len() > helper_words() && helper_enabled())
+    if !helper_enabled() {
+        return false;
+    }
+    match work {
+        Work::Compute { words, .. } => words.len() > helper_words(),
+        // a raw module is deferred whole precisely because it is giant
+        Work::ComputeRaw { bytes, .. } => bytes.len() / 4 > helper_words(),
+        Work::Graphics(_) => false,
+    }
 }
 
 /// FNV-1a over the module's words and their count: the sidecar's key of a helper-compiled
@@ -574,80 +624,97 @@ fn helper_cache_record(hash: u64) {
 /// The driver's compile of a deferred compute module (the worker thread).
 fn compile_slow(job: &Slow) -> Result<vk::Pipeline, String> {
     let d = &job.device;
-    // held until the in-process compile below ends
-    let mut _fallback_permit = None;
-    let (words, required, full) = match &job.work {
+    let (words, required, full, samplers) = match &job.work {
         Work::Graphics(g) => return compile_graphics(g, d, job.cache),
         Work::Compute {
             words,
             required,
             full,
             samplers,
-        } => {
-            // A module above the helper threshold is compiled by the child process; the
-            // pipeline is re-created here from the child's cache blob (a driver cache hit
-            // costs no JIT and no host memory). Any helper failure falls back to the
-            // in-process compile below.
-            if words.len() > helper_words() && helper_enabled() {
-                let hash = module_hash(words);
-                let stage = crate::compile_helper::Stage {
-                    device: &job.device,
-                    cache: job.cache,
-                    layout: job.layout,
-                    words,
-                    required: *required,
-                    full: *full,
-                };
-                // a module whose helper blob reached the persistent cache is re-created from
-                // that cache alone, no child process; the sidecar outlives the cache file
-                // (a crash, a dropped or oversized cache), so only a real hit counts
-                if helper_cache_contains(hash) {
-                    if let Some(p) = stage.cached() {
+        } => (words, *required, *full, samplers),
+        // translated by the worker just before, in `build_raw_compute`
+        Work::ComputeRaw { .. } => unreachable!("a raw module is built by build_raw_compute"),
+    };
+    compile_compute(d, job.cache, job.layout, words, required, full, samplers, job.helper_slot)
+}
+
+/// The pipeline of a translated compute module, made on `d`: a module above the helper
+/// threshold is compiled by the child process, and the pipeline is re-created here from the
+/// child's cache blob (a driver cache hit costs no JIT and no host memory); any helper
+/// failure falls back to the in-process compile. The static samplers of the layout's set 1
+/// are passed to the child so that it builds the same descriptor layout.
+fn compile_compute(
+    d: &ash::Device,
+    cache: vk::PipelineCache,
+    layout: vk::PipelineLayout,
+    words: &[u32],
+    required: u32,
+    full: bool,
+    samplers: &[crate::shader::resource::SamplerDesc],
+    helper_slot: bool,
+) -> Result<vk::Pipeline, String> {
+    if words.len() > helper_words() && helper_enabled() {
+        let hash = module_hash(words);
+        let stage = crate::compile_helper::Stage {
+            device: d,
+            cache,
+            layout,
+            words,
+            required,
+            full,
+        };
+        // a module whose helper blob reached the persistent cache is re-created from
+        // that cache alone, no child process; the sidecar outlives the cache file
+        // (a crash, a dropped or oversized cache), so only a real hit counts
+        if helper_cache_contains(hash) {
+            if let Some(p) = stage.cached() {
+                return Ok(p);
+            }
+        }
+        let why = match crate::compile_helper::compile_blob(driver_vendor(), words, required, full, samplers) {
+            Ok((blob, rss_kib)) => {
+                eprintln!(
+                    "nativ64-gpu: helper compiled {} words, child peak RSS {} MiB",
+                    words.len(),
+                    rss_kib >> 10
+                );
+                match stage.from_blob(&blob) {
+                    Ok((p, hit)) => {
+                        if hit {
+                            helper_cache_record(hash);
+                        } else {
+                            log_once("the helper's blob was not a verified cache hit".into());
+                        }
                         return Ok(p);
                     }
-                }
-                let why = match crate::compile_helper::compile_blob(
-                    driver_vendor(),
-                    words,
-                    *required,
-                    *full,
-                    samplers,
-                ) {
-                    Ok((blob, rss_kib)) => {
-                        eprintln!(
-                            "nativ64-gpu: helper compiled {} words, child peak RSS {} MiB",
-                            words.len(),
-                            rss_kib >> 10
-                        );
-                        match stage.from_blob(&blob) {
-                            Ok((p, hit)) => {
-                                if hit {
-                                    helper_cache_record(hash);
-                                } else {
-                                    log_once(
-                                        "the helper's blob was not a verified cache hit".into(),
-                                    );
-                                }
-                                return Ok(p);
-                            }
-                            Err(e) => e,
-                        }
-                    }
-                    Err(ChildError::Failed(e)) => e,
-                    Err(ChildError::Killed(e)) => return Err(e),
-                };
-                log_once(format!(
-                    "compile helper failed ({why}); the module is compiled in process"
-                ));
-                // a worker that holds the helper's budget takes the in-process one too:
-                // several giants must not compile in this process at once
-                if job.helper_slot {
-                    _fallback_permit = Some(CompileBudget::acquire(words.len()));
+                    Err(e) => e,
                 }
             }
-            (words, *required, *full)
+            Err(ChildError::Failed(e)) => e,
+            Err(ChildError::Killed(e)) => return Err(e),
+        };
+        log_once(format!(
+            "compile helper failed ({why}); the module is compiled in process"
+        ));
+        // a worker that holds the helper's budget takes the in-process one too:
+        // several giants must not compile in this process at once
+        if helper_slot {
+            let _fallback_permit = CompileBudget::acquire(words.len());
+            return compile_compute_inprocess(d, cache, layout, words, required, full);
         }
-    };
+    }
+    compile_compute_inprocess(d, cache, layout, words, required, full)
+}
+
+/// The in-process driver compile of a translated compute module.
+fn compile_compute_inprocess(
+    d: &ash::Device,
+    cache: vk::PipelineCache,
+    layout: vk::PipelineLayout,
+    words: &[u32],
+    required: u32,
+    full: bool,
+) -> Result<vk::Pipeline, String> {
     // SAFETY: the module is destroyed before returning; the pipeline goes to its owner. The
     // device outlives the worker (`Pipelines` joins it before its own drop ends).
     unsafe {
@@ -669,8 +736,8 @@ fn compile_slow(job: &Slow) -> Result<vk::Pipeline, String> {
         }
         let info = vk::ComputePipelineCreateInfo::default()
             .stage(stage_info)
-            .layout(job.layout);
-        let made = d.create_compute_pipelines(job.cache, &[info], None);
+            .layout(layout);
+        let made = d.create_compute_pipelines(cache, &[info], None);
         d.destroy_shader_module(module, None);
         match made {
             Ok(p) => Ok(p[0]),
@@ -745,13 +812,15 @@ impl<'g> Pipelines<'g> {
                 Some(Outcome::Pending(_))
             ) {
                 // nobody waits for this pipeline: it is ours to destroy
-                if let Ok(p) = done.made {
-                    #[cfg(test)]
-                    {
-                        TEST_DESTROYS.fetch_add(1, Ordering::Relaxed);
+                if let Ok(m) = &done.made {
+                    if let Some(p) = m.pipeline() {
+                        #[cfg(test)]
+                        {
+                            TEST_DESTROYS.fetch_add(1, Ordering::Relaxed);
+                        }
+                        // SAFETY: made by the worker, in no outcome; the queue never used it.
+                        unsafe { self.gpu.device.destroy_pipeline(p, None) };
                     }
-                    // SAFETY: made by the worker, in no outcome; the queue never used it.
-                    unsafe { self.gpu.device.destroy_pipeline(p, None) };
                 }
                 continue;
             }
@@ -764,7 +833,11 @@ impl<'g> Pipelines<'g> {
             let b = b.clone();
             slot.last_used = self.gpu.pipeline_use_stamp();
             slot.outcome = match done.made {
-                Ok(pipeline) => {
+                Ok(DoneMade::Built(built)) => {
+                    self.gpu.pipeline_added();
+                    Outcome::Built(built)
+                }
+                Ok(DoneMade::Pipeline(pipeline)) => {
                     self.gpu.pipeline_added();
                     Outcome::Built(Built { pipeline, ..b })
                 }
@@ -811,6 +884,63 @@ impl<'g> Pipelines<'g> {
     ) -> Outcome {
         match made {
             Ok(Made::Ready(b)) => outcome(pd, rect, Ok(b)),
+            Ok(Made::DeferredRaw(bytes, env)) => {
+                // a giant module deferred whole: no `Built` yet, the worker makes it; the
+                // placeholder's fields are never read (a pending draw or dispatch is skipped)
+                let b = Built {
+                    pipeline: vk::Pipeline::null(),
+                    mesh: false,
+                    task: false,
+                    layouts: Layouts {
+                        layout: env.factory.plain_layout(),
+                        set1: None,
+                    },
+                    rows: Vec::new(),
+                    pointers: Vec::new(),
+                    color: Vec::new(),
+                    depth: None,
+                    vertex_slots: Vec::new(),
+                    strip_cut: false,
+                    topology_type: 0,
+                    topology: vk::PrimitiveTopology::POINT_LIST,
+                    words: bytes.len() / 4,
+                };
+                let work = Work::ComputeRaw { bytes, env };
+                let n = work.size();
+                let lane = usize::from(n > GIANT_WORDS);
+                if self.worker[lane].is_none() {
+                    let threads = if lane == 1 {
+                        parallel::workers().min(helper_threads())
+                    } else if QUEUED[0].load(Ordering::Relaxed) > BURST_BACKLOG {
+                        1
+                    } else {
+                        parallel::workers().min(4)
+                    };
+                    self.worker[lane] = Worker::spawn(threads);
+                }
+                let job = Slow {
+                    key: key.clone(),
+                    work,
+                    layout: vk::PipelineLayout::null(),
+                    device: self.gpu.device.clone(),
+                    cache: self.gpu.pipeline_cache(),
+                };
+                let sent = self.worker[lane].as_ref().is_some_and(|w| w.send(job));
+                if sent {
+                    eprintln!(
+                        "nativ64-gpu: slow pipeline {} deferred whole to its own thread ({} raw words)",
+                        pd.serial,
+                        n
+                    );
+                    Outcome::Pending(b)
+                } else {
+                    outcome(
+                        pd,
+                        rect,
+                        Err("the slow compile thread is not running".into()),
+                    )
+                }
+            }
             Ok(Made::Deferred(b, work)) => {
                 let n = work.size();
                 let lane = usize::from(n > GIANT_WORDS);
@@ -880,13 +1010,24 @@ impl<'g> Pipelines<'g> {
             let _step = profile::step(profile::Step::Pipeline);
             let t0 = Instant::now();
             let shared = Mutex::new((bindless, samplers));
-            let job = Job {
-                pd,
-                rect,
-                injected: injected(pd.serial),
-                async_words: self.async_words,
+            // a giant compute module is deferred whole: translating it here would stall the
+            // frame for seconds (the title's pool-exhaustion window), so the worker translates
+            // it and this thread only queues it, skipping the draw or dispatch meanwhile
+            let built = match giant_raw(pd) {
+                Some(raw) => {
+                    let g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    Ok(Made::DeferredRaw(raw.to_vec(), Arc::new(build_env(gpu, g.0))))
+                }
+                None => {
+                    let job = Job {
+                        pd,
+                        rect,
+                        injected: injected(pd.serial),
+                        async_words: self.async_words,
+                    };
+                    compile(gpu, &layouts_of(&shared), &job, formats)
+                }
             };
-            let built = compile(gpu, &layouts_of(&shared), &job, formats);
             profile::exec_add(profile::Exec::Pipelines, 1);
             profile::exec_since(profile::Exec::PipelineNs, t0);
             if self.evicted.remove(&pd.serial) {
@@ -953,6 +1094,12 @@ impl<'g> Pipelines<'g> {
         let layouts = layouts_of(&shared);
         let stamp = gpu.pipeline_use_stamp();
         let take = |job: &Job<'_>| {
+            // a giant compute module is deferred whole, not translated here: this batch may
+            // run on the replay thread, and translating a million-word module stalls the frame
+            if let Some(raw) = giant_raw(job.pd) {
+                let g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                return Ok(Made::DeferredRaw(raw.to_vec(), Arc::new(build_env(gpu, g.0))));
+            }
             // a prefetch compile counts against the same in-flight budget as the slow lane's:
             // the world's first frames queue hundreds of modules and the batch used to add
             // unbounded driver-compiler memory on top of it
@@ -2776,6 +2923,106 @@ fn build_compute(
     Ok(Made::Ready(built))
 }
 
+/// Raw compute-stage words above which a module is giant: translating it on the replay
+/// thread takes seconds and stalls the frame (the title's handle-pool window), so it is
+/// deferred whole — translation included — to a compile worker.
+const GIANT_RAW_WORDS: usize = 256 * 1024;
+
+/// The compute stage of `pd`, when it is a lone compute pipeline whose raw module is giant.
+fn giant_raw(pd: &PipelineData) -> Option<&[u8]> {
+    if pd.graphics.is_some() {
+        return None;
+    }
+    let bytes = stage(pd, "compute")?;
+    (bytes.len() / 4 > GIANT_RAW_WORDS).then_some(bytes)
+}
+
+/// The owned context a worker needs to translate and lay out a giant module.
+fn build_env(gpu: &Gpu, bindless: &Bindless<'_>) -> BuildEnv {
+    BuildEnv {
+        subgroups: gpu.subgroups,
+        host: gpu.host(),
+        factory: bindless.factory(),
+    }
+}
+
+/// Translates a giant raw compute module and makes its pipeline, on a worker thread: the
+/// replay thread never touches the module. The helper child compiles it out of process, so
+/// a frame is never held up by it; its dispatches are skipped until this returns.
+fn build_raw_compute(job: &Slow, bytes: &[u8], env: &BuildEnv) -> Result<Built, String> {
+    let mut required = 0u32;
+    let mut full_subgroups = false;
+    let cs = parse_stage(bytes, "compute")?;
+    let host = env.subgroups.size;
+    let t = match super::tcache::translate_stage(bytes, &cs, host, env.host) {
+        Err(e)
+            if host != 32
+                && e.contains("a wave32 program")
+                && env.subgroups.can_require(vk::ShaderStageFlags::COMPUTE, 32) =>
+        {
+            required = 32;
+            super::tcache::translate_stage(bytes, &cs, 32, env.host)?
+        }
+        Err(e)
+            if host != 64
+                && e.contains("a wave64 program with a rank in a mask")
+                && env.subgroups.can_require(vk::ShaderStageFlags::COMPUTE, 64) =>
+        {
+            required = 64;
+            super::tcache::translate_stage(bytes, &cs, 64, env.host)?
+        }
+        t => t?,
+    };
+    if t.full_subgroups != 0 {
+        required = env.subgroups.full_size(t.full_subgroups)?;
+        full_subgroups = true;
+    }
+    if t.memory_addresses {
+        return Err("a stage that reads memory through an address it loaded".into());
+    }
+    let rows = cs.record().map(|r| r.layout.clone()).unwrap_or_default();
+    let mut words = t.words;
+    env.subgroups
+        .adapt(&mut words, vk::ShaderStageFlags::COMPUTE)?;
+    let layouts = env.factory.make(&t.samplers)?;
+    validate(&words, "compute");
+    fits(
+        &[("compute", &words)],
+        if words.len() > async_words() {
+            async_cap(module_cap(), max_async_words())
+        } else {
+            module_cap()
+        },
+    )?;
+    let nwords = words.len();
+    let mut built = Built {
+        pipeline: vk::Pipeline::null(),
+        mesh: false,
+        task: false,
+        layouts,
+        rows,
+        pointers: t.pointers,
+        color: Vec::new(),
+        depth: None,
+        vertex_slots: Vec::new(),
+        strip_cut: false,
+        topology_type: 0,
+        topology: vk::PrimitiveTopology::POINT_LIST,
+        words: nwords,
+    };
+    built.pipeline = compile_compute(
+        &job.device,
+        job.cache,
+        built.layouts.layout,
+        &words,
+        required,
+        full_subgroups,
+        &t.samplers,
+        job.helper_slot,
+    )?;
+    Ok(built)
+}
+
 /// The state the backend refuses rather than approximates.
 fn check_fixed(f: &FixedState, g: &GraphicsState, conservative: bool) -> Result<(), String> {
     if f.conservative && !conservative {
@@ -2993,6 +3240,21 @@ mod size_tests {
 mod tests {
     use super::{join_limit_of, join_within};
     use std::time::{Duration, Instant};
+
+    #[test]
+    /// A giant raw compute module is detected from its blob alone, without translating it, so
+    /// the replay thread defers it whole instead of stalling the frame on the translation.
+    #[test]
+    fn a_giant_raw_compute_module_is_deferred_whole_not_translated() {
+        let at = crate::d3d12::pipeline::test_compute(1, vec![0u8; 4 * super::GIANT_RAW_WORDS]);
+        assert!(super::giant_raw(&at).is_none(), "at the threshold: translated");
+        let giant =
+            crate::d3d12::pipeline::test_compute(2, vec![0u8; 4 * (super::GIANT_RAW_WORDS + 1)]);
+        let raw = super::giant_raw(&giant).expect("above the threshold: deferred whole");
+        assert_eq!(raw.len(), 4 * (super::GIANT_RAW_WORDS + 1));
+        let small = crate::d3d12::pipeline::test_compute(3, vec![0u8; 4096]);
+        assert!(super::giant_raw(&small).is_none());
+    }
 
     #[test]
     fn a_deferred_module_has_the_synchronous_cap_by_default() {

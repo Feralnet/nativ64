@@ -260,6 +260,16 @@ impl Drop for SamplerCache<'_> {
 }
 
 fn make(gpu: &Gpu, s: &Spec) -> Option<vk::Sampler> {
+    make_on(&gpu.device, gpu.caps.mirror_clamp, gpu.caps.max_anisotropy, s)
+}
+
+/// `make` without a `Gpu`, for a compile worker that only owns the device.
+pub(super) fn make_on(
+    device: &ash::Device,
+    mirror_clamp: bool,
+    max_anisotropy: Option<f32>,
+    s: &Spec,
+) -> Option<vk::Sampler> {
     let filter = |linear| {
         if linear {
             vk::Filter::LINEAR
@@ -268,7 +278,7 @@ fn make(gpu: &Gpu, s: &Spec) -> Option<vk::Sampler> {
         }
     };
     let mode = |m: i32| {
-        if m == MIRROR_EDGE && !gpu.caps.mirror_clamp {
+        if m == MIRROR_EDGE && !mirror_clamp {
             vk::SamplerAddressMode::CLAMP_TO_EDGE
         } else {
             vk::SamplerAddressMode::from_raw(m)
@@ -294,7 +304,7 @@ fn make(gpu: &Gpu, s: &Spec) -> Option<vk::Sampler> {
         .min_lod(f32::from_bits(s.min_lod).min(max_lod))
         .max_lod(max_lod)
         .border_color(vk::BorderColor::from_raw(s.border));
-    if let (Some(max), true) = (gpu.caps.max_anisotropy, s.anisotropy > 1) {
+    if let (Some(max), true) = (max_anisotropy, s.anisotropy > 1) {
         ci = ci
             .anisotropy_enable(true)
             .max_anisotropy(f32::from(s.anisotropy).min(max));
@@ -305,7 +315,7 @@ fn make(gpu: &Gpu, s: &Spec) -> Option<vk::Sampler> {
             .compare_op(vk::CompareOp::from_raw(op));
     }
     // SAFETY: a valid create info; destroyed by the cache's `Drop`.
-    match unsafe { gpu.device.create_sampler(&ci, None) } {
+    match unsafe { device.create_sampler(&ci, None) } {
         Ok(h) => Some(h),
         Err(e) => {
             log_once(format!("vkCreateSampler for {s:?}: {e}"));

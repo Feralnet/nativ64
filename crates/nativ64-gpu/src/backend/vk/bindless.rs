@@ -176,6 +176,124 @@ struct StaticSet {
     layouts: Layouts,
 }
 
+/// The owned pieces to make a `Layouts` off the replay thread: a compile worker translating a
+/// giant module has no `Bindless`, so it gets one of these (from `Bindless::factory`) and makes
+/// the layout itself, on the same device. Structurally equal to what `Bindless::layouts`
+/// makes, so the pipeline made with it binds the same sets.
+pub struct LayoutFactory {
+    device: ash::Device,
+    set_layout: vk::DescriptorSetLayout,
+    plain_layout: vk::PipelineLayout,
+    push_stages: vk::ShaderStageFlags,
+    mirror_clamp: bool,
+    max_anisotropy: Option<f32>,
+}
+
+/// Pools of the sets `LayoutFactory` allocated (a descriptor pool must outlive its sets; the
+/// few giant pipelines of a run make a handful of them).
+static FACTORY_POOLS: std::sync::Mutex<Vec<vk::DescriptorPool>> =
+    std::sync::Mutex::new(Vec::new());
+
+impl LayoutFactory {
+    /// The layout without static samplers.
+    pub fn plain_layout(&self) -> vk::PipelineLayout {
+        self.plain_layout
+    }
+
+    /// The one-shot `Bindless::layouts` for `samplers`.
+    pub fn make(&self, samplers: &[SamplerDesc]) -> std::result::Result<Layouts, String> {
+        if samplers.is_empty() {
+            return Ok(Layouts {
+                layout: self.plain_layout,
+                set1: None,
+            });
+        }
+        if samplers.len() > STATIC_SAMPLERS as usize {
+            return Err(format!("{} static samplers", samplers.len()));
+        }
+        let d = &self.device;
+        let handles = samplers
+            .iter()
+            .map(|desc| {
+                super::sampler::make_on(
+                    d,
+                    self.mirror_clamp,
+                    self.max_anisotropy,
+                    &Spec::from_static(desc),
+                )
+                .ok_or("a static sampler")
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        // SAFETY: objects made here are owned by the kept pool or destroyed on the error paths.
+        unsafe {
+            let size = [vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::SAMPLER)
+                .descriptor_count(STATIC_SAMPLERS)];
+            let pool = d
+                .create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .max_sets(1)
+                        .pool_sizes(&size),
+                    None,
+                )
+                .map_err(|e| format!("vkCreateDescriptorPool: {e}"))?;
+            let each: Vec<[vk::Sampler; 1]> = handles.iter().map(|&h| [h]).collect();
+            let bindings: Vec<_> = each
+                .iter()
+                .enumerate()
+                .map(|(k, h)| {
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(k as u32)
+                        .descriptor_type(vk::DescriptorType::SAMPLER)
+                        .stage_flags(vk::ShaderStageFlags::ALL)
+                        .immutable_samplers(h)
+                })
+                .collect();
+            let set_layout = d
+                .create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                    None,
+                )
+                .map_err(|e| format!("vkCreateDescriptorSetLayout: {e}"))?;
+            let both = [self.set_layout, set_layout];
+            let set = match d.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(pool)
+                    .set_layouts(&both[1..]),
+            ) {
+                Ok(s) => s[0],
+                Err(e) => {
+                    d.destroy_descriptor_set_layout(set_layout, None);
+                    d.destroy_descriptor_pool(pool, None);
+                    return Err(format!("vkAllocateDescriptorSets (static samplers): {e}"));
+                }
+            };
+            let push = [vk::PushConstantRange::default()
+                .stage_flags(self.push_stages)
+                .offset(0)
+                .size(8)];
+            let layout = match d.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&both)
+                    .push_constant_ranges(&push),
+                None,
+            ) {
+                Ok(l) => l,
+                Err(e) => {
+                    d.destroy_descriptor_set_layout(set_layout, None);
+                    d.destroy_descriptor_pool(pool, None);
+                    return Err(format!("vkCreatePipelineLayout: {e}"));
+                }
+            };
+            FACTORY_POOLS.lock().unwrap_or_else(|e| e.into_inner()).push(pool);
+            Ok(Layouts {
+                layout,
+                set1: Some(set),
+            })
+        }
+    }
+}
+
 /// The bindless set and the pipeline layouts draws use.
 pub struct Bindless<'g> {
     gpu: &'g Gpu,
@@ -317,6 +435,18 @@ impl<'g> Bindless<'g> {
                 ),
             )?;
             Ok(this)
+        }
+    }
+
+    /// The owned pieces a compile worker needs to make a `Layouts` without this `Bindless`.
+    pub fn factory(&self) -> LayoutFactory {
+        LayoutFactory {
+            device: self.gpu.device.clone(),
+            set_layout: self.set_layout,
+            plain_layout: self.layout,
+            push_stages: self.gpu.push_stages(),
+            mirror_clamp: self.gpu.caps.mirror_clamp,
+            max_anisotropy: self.gpu.caps.max_anisotropy,
         }
     }
 
