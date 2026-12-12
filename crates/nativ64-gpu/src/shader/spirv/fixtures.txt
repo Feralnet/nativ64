@@ -2772,3 +2772,5 @@ f4020a7e	v_mov_b32 v5, 2.0
 0b021c7e	v_mov_b32 v14, s11
 700070e000140380	buffer_store_dword v20, off, s[12:15], 0 offset:112
 840004f4000000fa	s_load_dwordx2 s[2:3], s[8:9], 0x0
+010001d502002900	v_cndmask_b32_e64 v1, s2, 0, s10
+030001d580042800	v_cndmask_b32_e64 v3, 0, s2, s10

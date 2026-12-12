@@ -376,8 +376,9 @@ fn type_masks_numeric(f: &Func, seeds: &HashSet<Val>) -> Masks {
 /// lane, 0 or all ones, so a number. Typed as a mask it is one bit per lane, and the scalar
 /// uses that mean the whole word (`s_cmp_eq_u32 s, -1`; `s_and_b32 s, counter, s` feeding a
 /// vector add) would read the bit. It is a number only when every read is of that kind: a
-/// scalar compare, or an `s_and_b32` with another number. Any other read (a vector move, an
-/// `s_and` with EXEC) keeps it a mask, which those reads rebuild exactly.
+/// scalar compare, an `s_and_b32` with another number, or a value (not the condition) of a
+/// `v_cndmask`. Any other read (a vector move, an `s_and` with EXEC) keeps it a mask, which
+/// those reads rebuild exactly.
 fn numeric_selects(f: &Func, m: &Masks) -> HashSet<usize> {
     // every read of a value: the reading instruction, or None for a phi or a branch
     let mut reads: HashMap<Val, Vec<Option<&Inst>>> = HashMap::default();
@@ -450,6 +451,12 @@ fn numeric_selects(f: &Func, m: &Masks) -> HashSet<usize> {
                             let Some(r) = r else { return false };
                             if r.instr.enc == Enc::Sopc {
                                 return true;
+                            }
+                            if r.instr.name().starts_with("v_cndmask") {
+                                // the third source, or an implicit VCC, is the lane condition
+                                let is_d = |s: &Src| matches!(s, Src::Val(v) if v == d);
+                                return !r.srcs.iter().skip(2).flatten().any(is_d)
+                                    && !r.imps.iter().any(|(_, s)| is_d(s));
                             }
                             matches!(
                                 mask_op_of(r),

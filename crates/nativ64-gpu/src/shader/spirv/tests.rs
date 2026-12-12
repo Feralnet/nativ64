@@ -5220,6 +5220,42 @@ fn a_uniform_all_ones_word_read_as_a_number_keeps_every_bit() {
     }
 }
 
+/// The same word as a value of `v_cndmask`, the other value picked where the lane's bit of a
+/// second select is set: every lane reads the whole word, not its own bit.
+#[test]
+fn a_uniform_all_ones_word_selected_by_a_vector_keeps_every_bit() {
+    let lines = [
+        "s_cmp_gt_u32 s0, s1",
+        "s_cselect_b32 s2, -1, 0",
+        "s_cmp_eq_u32 s6, s7",
+        "s_cselect_b32 s10, exec_lo, 0",
+        "v_cndmask_b32_e64 v1, s2, 0, s10",
+        "v_cndmask_b32_e64 v3, 0, s2, s10",
+    ];
+    assert_eq!(first_cross_lane(&lines), "");
+    let (fun, st) = wave_ok(&lines);
+    module_of(&fun).unwrap();
+    for (a, b, word) in [(9, 8, u32::MAX), (8, 9, 0)] {
+        for picked in [true, false] {
+            for host in [4, 8, 32] {
+                let s7 = if picked { 1 } else { 2 };
+                for out in lock(&fun, &st, 32, host, |_| {
+                    vec![
+                        (Reg::S(0), a),
+                        (Reg::S(1), b),
+                        (Reg::S(6), 1),
+                        (Reg::S(7), s7),
+                    ]
+                }) {
+                    let (v1, v3) = if picked { (0, word) } else { (word, 0) };
+                    assert_eq!(get(&out, Reg::V(1)), v1);
+                    assert_eq!(get(&out, Reg::V(3)), v3);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_lane_mask_move_reassembles_the_word_instead_of_expanding_one_bit() {
     let lines = ["v_cmp_lt_u32_e32 vcc_lo, 3, v0", "v_mov_b32 v1, vcc_lo"];
