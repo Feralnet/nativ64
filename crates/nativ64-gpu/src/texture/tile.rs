@@ -340,6 +340,7 @@ fn detile_with(
 /// One depth slice `z` of subresource `subresource` (mip + slice * mips) of plane `plane` out of
 /// the tiled memory `tiled` into `linear`, which holds that one slice: rows of `row_pitch`
 /// bytes. Only the texels are written.
+#[allow(clippy::too_many_arguments)]
 pub fn detile_slice(
     layout: &Layout,
     plane: usize,
