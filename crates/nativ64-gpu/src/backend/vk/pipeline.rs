@@ -427,9 +427,9 @@ impl Drop for Permit {
 /// The words of helper children in flight at once (`NATIV64_HELPER_WORDS`, default 6M words,
 /// about three giant modules): each child's driver compile holds its host memory in the
 /// child, which dies with it, so several children may run at once where the in-process
-/// `CompileBudget` lets only one giant through. The child peak RSS measured on nativbox
-/// (31 GB box, 10G run cap, parent anon peak ~3.3 GB) bounds this: three children of a
-/// 1.74M-word module stayed well under the cap.
+/// `CompileBudget` lets only one giant through. How many children actually run is capped by
+/// `NATIV64_HELPER_CHILDREN` (see `compile_helper`): a child peaks at ~8.7 GB RSS on nativbox
+/// and the run's 10G cap counts the children, so the default is one at a time.
 struct HelperBudget {
     inflight: usize,
     next: u64,

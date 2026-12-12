@@ -136,10 +136,50 @@ fn child() -> Option<Child> {
     Some(Child::SameExe)
 }
 
+/// How many helper children may run at once (`NATIV64_HELPER_CHILDREN`, default 1): a
+/// child's peak RSS measured on nativbox is ~8.7 GB (a 250k-word module's NVVM compile), and
+/// the run's memory cap (10G) counts the children too — three at once OOM-killed the run,
+/// so under that cap only one child fits next to the parent (~3.3 GB anon).
+fn child_slots() -> &'static (std::sync::Mutex<usize>, std::sync::Condvar) {
+    static S: std::sync::OnceLock<(std::sync::Mutex<usize>, std::sync::Condvar)> =
+        std::sync::OnceLock::new();
+    S.get_or_init(|| {
+        let limit = std::env::var("NATIV64_HELPER_CHILDREN")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .max(1);
+        (std::sync::Mutex::new(limit), std::sync::Condvar::new())
+    })
+}
+
+struct ChildSlot;
+
+impl ChildSlot {
+    fn take() -> ChildSlot {
+        let (lock, wake) = child_slots();
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *g == 0 {
+            g = wake.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        *g -= 1;
+        ChildSlot
+    }
+}
+
+impl Drop for ChildSlot {
+    fn drop(&mut self) {
+        let (lock, wake) = child_slots();
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        wake.notify_one();
+    }
+}
+
 /// Compiles `words` in a child process and returns its pipeline cache blob with the child's
 /// peak resident memory (KiB, from `wait4`'s `ru_maxrss`): the child's compiler memory dies
 /// with it, and the peak tells how many children the box can run at once.
 pub fn compile_blob(vendor: u32, words: &[u32], required: u32, full: bool) -> Option<(Vec<u8>, i64)> {
+    let _slot = ChildSlot::take();
     let req = encode_request(&Request {
         vendor,
         required,
