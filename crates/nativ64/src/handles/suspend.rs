@@ -584,6 +584,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        nativ64_tsan,
+        ignore = "parks a thread via a real-time signal and ucontext; TSan interposes on signals"
+    )]
     fn a_stop_inside_a_host_section_waits_for_its_end() {
         let park = Arc::new(Parked::new());
         let tid = Arc::new(AtomicUsize::new(0));
@@ -653,6 +657,10 @@ mod tests {
     static PLAIN: Mutex<u32> = Mutex::new(0);
 
     #[test]
+    #[cfg_attr(
+        nativ64_tsan,
+        ignore = "parks a thread via a real-time signal and ucontext; TSan interposes on signals"
+    )]
     fn a_thread_in_host_code_is_not_stopped_holding_any_host_lock() {
         let page = guest_page();
         let park = Arc::new(Parked::new());
@@ -685,6 +693,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        nativ64_tsan,
+        ignore = "parks a thread via a real-time signal and ucontext; TSan interposes on signals"
+    )]
     fn a_marked_wait_is_stopped_at_once() {
         let park = Arc::new(Parked::new());
         let tid = Arc::new(AtomicUsize::new(0));
@@ -716,6 +728,10 @@ mod tests {
     static RETAKEN: Mutex<u32> = Mutex::new(0);
 
     #[test]
+    #[cfg_attr(
+        nativ64_tsan,
+        ignore = "parks a thread via a real-time signal and ucontext; TSan interposes on signals"
+    )]
     fn a_marked_wait_is_not_stopped_while_it_holds_its_lock() {
         let park = Arc::new(Parked::new());
         let tid = Arc::new(AtomicUsize::new(0));
@@ -749,6 +765,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        nativ64_tsan,
+        ignore = "parks a thread via a real-time signal and ucontext; TSan interposes on signals"
+    )]
     fn an_unmarked_wait_is_stopped_after_a_delay() {
         let park = Arc::new(Parked::new());
         let tid = Arc::new(AtomicUsize::new(0));

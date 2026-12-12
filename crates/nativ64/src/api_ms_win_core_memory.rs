@@ -1166,6 +1166,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        nativ64_tsan,
+        ignore = "mincore on an unmapped address is intercepted by TSan and no longer fails"
+    )]
     fn a_stack_is_committed_down_to_its_stack_pointer() {
         const SIZE: usize = 1 << 20;
         // SAFETY: a private anonymous mapping, unmapped below.
