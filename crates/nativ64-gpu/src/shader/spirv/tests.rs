@@ -6743,6 +6743,22 @@ pub(crate) mod stage {
         t
     }
 
+    #[test]
+    fn translating_twice_gives_byte_identical_spirv() {
+        let host = super::super::Host::default();
+        let vs = vs_blob();
+        let ps = ps_blob(0, &["v_mov_b32 v2, 1.0", "exp mrt0, v2, v2, v2, v2 done"]);
+        for _ in 0..2 {
+            let a = io::translate_stage_on(&vs, &[], None, 64, host).unwrap();
+            let b = io::translate_stage_on(&vs, &[], None, 64, host).unwrap();
+            assert_eq!(a.words, b.words, "the same blob translated twice differs");
+            let (va, pa) = io::translate_pair_on(&vs, &ps, &[28], 64, host, false).unwrap();
+            let (vb, pb) = io::translate_pair_on(&vs, &ps, &[28], 64, host, false).unwrap();
+            assert_eq!(va.words, vb.words, "the same pair translated twice differs");
+            assert_eq!(pa.words, pb.words, "the same pair translated twice differs");
+        }
+    }
+
     const LOCATION: u32 = 30;
     const BUILT_IN: u32 = 11;
     const FLAT: u32 = 14;

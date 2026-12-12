@@ -655,6 +655,14 @@ fn compile_compute(
 ) -> Result<vk::Pipeline, String> {
     if words.len() > helper_words() && helper_enabled() {
         let hash = module_hash(words);
+        eprintln!("nativ64-gpu: helper module {hash:016x} words {}", words.len());
+        if let Some(dir) = std::env::var_os("NATIV64_DUMP_MODULES") {
+            let p = std::path::Path::new(&dir).join(format!("{hash:016x}.spv"));
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            if let Err(e) = std::fs::write(&p, bytes) {
+                eprintln!("nativ64-gpu: NATIV64_DUMP_MODULES: {e}");
+            }
+        }
         let stage = crate::compile_helper::Stage {
             device: d,
             cache,
