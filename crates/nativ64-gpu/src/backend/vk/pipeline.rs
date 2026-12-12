@@ -121,7 +121,16 @@ enum Work {
         env: Arc<BuildEnv>,
     },
     Graphics(Box<Gfx>),
+    /// Queued with its modules' words written out (`spool`): `work` has them empty.
+    Spooled {
+        size: usize,
+        parts: Vec<super::spool::Spooled>,
+        work: Box<Work>,
+    },
 }
+
+/// Queued modules below this many words stay in memory.
+const SPOOL_WORDS: usize = 16 * 1024;
 
 /// The owned context a worker needs to translate a module and make its layouts, without the
 /// replay thread's `Bindless`/`SamplerCache`.
@@ -264,6 +273,7 @@ impl Worker {
                                 g = queue.wake.wait(g).unwrap_or_else(|e| e.into_inner());
                             }
                         };
+                        let loaded = job.work.unspool();
                         let permit = if helper_bound(&job.work) {
                             Slot::Helper(HelperBudget::acquire(job.work.size()))
                         } else {
@@ -288,12 +298,12 @@ impl Worker {
                         }
                         let t0 = Instant::now();
                         let rss = resident_kib();
-                        let made = match &job.work {
+                        let made = loaded.and_then(|()| match &job.work {
                             Work::ComputeRaw { bytes, env } => {
                                 build_raw_compute(&job, bytes, env).map(DoneMade::Built)
                             }
                             _ => compile_slow(&job).map(DoneMade::Pipeline),
-                        };
+                        });
                         let grown = resident_kib() - rss;
                         drop(permit);
                         let ms = t0.elapsed().as_millis();
@@ -340,7 +350,8 @@ impl Worker {
     /// Queues a job; false when no thread is left to take it. Never blocks: a giant module
     /// compiling for ten minutes must not stall the replay thread (the stuck detector would
     /// kill the run); the in-flight `CompileBudget` bounds the driver's memory instead.
-    fn send(&self, job: Slow) -> bool {
+    fn send(&self, mut job: Slow) -> bool {
+        job.work.spool();
         let mut g = self.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let words = job.work.size();
         if g.1 {
@@ -389,11 +400,67 @@ fn helper_threads() -> usize {
 }
 
 impl Work {
+    /// The translated modules' words, in the order `spool` writes them.
+    fn modules(&mut self) -> Vec<&mut Vec<u32>> {
+        match self {
+            Work::Compute { words, .. } => vec![words],
+            Work::Graphics(g) => std::iter::once(&mut g.vs)
+                .chain(g.ps.as_mut())
+                .chain(g.gs.as_mut())
+                .chain(g.task.as_mut())
+                .collect(),
+            Work::ComputeRaw { .. } | Work::Spooled { .. } => Vec::new(),
+        }
+    }
+
+    /// Writes a large job's words out; kept in memory when that fails.
+    fn spool(&mut self) {
+        let size = self.size();
+        if size < SPOOL_WORDS {
+            return;
+        }
+        let mut modules = self.modules();
+        let parts: Vec<_> = modules.iter().map_while(|m| super::spool::put(m)).collect();
+        if parts.is_empty() || parts.len() != modules.len() {
+            // what was written is read back, so that the file can empty
+            parts.into_iter().for_each(|p| drop(super::spool::take(p)));
+            return;
+        }
+        modules.iter_mut().for_each(|m| **m = Vec::new());
+        let work = Box::new(std::mem::replace(self, Work::empty()));
+        *self = Work::Spooled { size, parts, work };
+    }
+
+    /// Reads a spooled job's words back; on an error the job stays spooled and is refused.
+    fn unspool(&mut self) -> Result<(), String> {
+        let Work::Spooled { parts, work, .. } = self else {
+            return Ok(());
+        };
+        let words: Vec<_> = parts.drain(..).map(super::spool::take).collect();
+        let words = words.into_iter().collect::<Result<Vec<_>, _>>()?;
+        let mut work = std::mem::replace(&mut **work, Work::empty());
+        for (m, w) in work.modules().into_iter().zip(words) {
+            *m = w;
+        }
+        *self = work;
+        Ok(())
+    }
+
+    fn empty() -> Work {
+        Work::Compute {
+            words: Vec::new(),
+            required: 0,
+            full: false,
+            samplers: Vec::new(),
+        }
+    }
+
     /// The module's size in words (graphics: all stages).
     fn size(&self) -> usize {
         match self {
             Work::Compute { words, .. } => words.len(),
             Work::ComputeRaw { bytes, .. } => bytes.len() / 4,
+            Work::Spooled { size, .. } => *size,
             Work::Graphics(g) => {
                 g.vs.len()
                     + g.ps.as_ref().map_or(0, Vec::len)
@@ -551,7 +618,7 @@ fn helper_bound(work: &Work) -> bool {
         Work::Compute { words, .. } => words.len() > helper_words(),
         // a raw module is deferred whole precisely because it is giant
         Work::ComputeRaw { bytes, .. } => bytes.len() / 4 > helper_words(),
-        Work::Graphics(_) => false,
+        Work::Graphics(_) | Work::Spooled { .. } => false,
     }
 }
 
@@ -634,8 +701,18 @@ fn compile_slow(job: &Slow) -> Result<vk::Pipeline, String> {
         } => (words, *required, *full, samplers),
         // translated by the worker just before, in `build_raw_compute`
         Work::ComputeRaw { .. } => unreachable!("a raw module is built by build_raw_compute"),
+        Work::Spooled { .. } => unreachable!("a job is read back before it is compiled"),
     };
-    compile_compute(d, job.cache, job.layout, words, required, full, samplers, job.helper_slot)
+    compile_compute(
+        d,
+        job.cache,
+        job.layout,
+        words,
+        required,
+        full,
+        samplers,
+        job.helper_slot,
+    )
 }
 
 /// The pipeline of a translated compute module, made on `d`: a module above the helper
@@ -655,7 +732,10 @@ fn compile_compute(
 ) -> Result<vk::Pipeline, String> {
     if words.len() > helper_words() && helper_enabled() {
         let hash = module_hash(words);
-        eprintln!("nativ64-gpu: helper module {hash:016x} words {}", words.len());
+        eprintln!(
+            "nativ64-gpu: helper module {hash:016x} words {}",
+            words.len()
+        );
         if let Some(dir) = std::env::var_os("NATIV64_DUMP_MODULES") {
             let p = std::path::Path::new(&dir).join(format!("{hash:016x}.spv"));
             let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -679,10 +759,16 @@ fn compile_compute(
                 return Ok(p);
             }
         }
-        let why = match crate::compile_helper::compile_blob(driver_vendor(), words, required, full, samplers) {
+        let why = match crate::compile_helper::compile_blob(
+            driver_vendor(),
+            words,
+            required,
+            full,
+            samplers,
+        ) {
             Ok((blob, rss_kib)) => {
                 eprintln!(
-                    "nativ64-gpu: helper compiled {} words, child peak RSS {} MiB",
+                    "nativ64-gpu: helper compiled {hash:016x} words {}, child peak RSS {} MiB",
                     words.len(),
                     rss_kib >> 10
                 );
@@ -1025,7 +1111,10 @@ impl<'g> Pipelines<'g> {
             let built = match giant_raw(pd) {
                 Some(raw) => {
                     let g = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    Ok(Made::DeferredRaw(raw.to_vec(), Arc::new(build_env(gpu, g.0))))
+                    Ok(Made::DeferredRaw(
+                        raw.to_vec(),
+                        Arc::new(build_env(gpu, g.0)),
+                    ))
                 }
                 None => {
                     let job = Job {
@@ -1107,7 +1196,10 @@ impl<'g> Pipelines<'g> {
             // run on the replay thread, and translating a million-word module stalls the frame
             if let Some(raw) = giant_raw(job.pd) {
                 let g = shared.lock().unwrap_or_else(|e| e.into_inner());
-                return Ok(Made::DeferredRaw(raw.to_vec(), Arc::new(build_env(gpu, g.0))));
+                return Ok(Made::DeferredRaw(
+                    raw.to_vec(),
+                    Arc::new(build_env(gpu, g.0)),
+                ));
             }
             // a prefetch compile counts against the same in-flight budget as the slow lane's:
             // the world's first frames queue hundreds of modules and the batch used to add
@@ -3250,12 +3342,35 @@ mod tests {
     use super::{join_limit_of, join_within};
     use std::time::{Duration, Instant};
 
+    #[test]
+    fn a_queued_module_comes_back_from_the_spool() {
+        use super::{Work, SPOOL_WORDS};
+        let module: Vec<u32> = (0..SPOOL_WORDS as u32).collect();
+        let mut work = Work::Compute {
+            words: module.clone(),
+            required: 64,
+            full: true,
+            samplers: Vec::new(),
+        };
+        work.spool();
+        assert!(matches!(work, Work::Spooled { .. }));
+        assert_eq!(work.size(), module.len());
+        work.unspool().unwrap();
+        assert!(matches!(
+            work,
+            Work::Compute { words, required: 64, full: true, .. } if words == module
+        ));
+    }
+
     /// A giant raw compute module is detected from its blob alone, without translating it, so
     /// the replay thread defers it whole instead of stalling the frame on the translation.
     #[test]
     fn a_giant_raw_compute_module_is_deferred_whole_not_translated() {
         let at = crate::d3d12::pipeline::test_compute(1, vec![0u8; 4 * super::GIANT_RAW_WORDS]);
-        assert!(super::giant_raw(&at).is_none(), "at the threshold: translated");
+        assert!(
+            super::giant_raw(&at).is_none(),
+            "at the threshold: translated"
+        );
         let giant =
             crate::d3d12::pipeline::test_compute(2, vec![0u8; 4 * (super::GIANT_RAW_WORDS + 1)]);
         let raw = super::giant_raw(&giant).expect("above the threshold: deferred whole");
