@@ -728,7 +728,9 @@ impl Gpu {
             .shader_demote_to_helper_invocation(true)
             .shader_integer_dot_product(have_f.f13.shader_integer_dot_product != 0)
             .subgroup_size_control(have_f.f13.subgroup_size_control != 0)
-            .compute_full_subgroups(have_f.f13.compute_full_subgroups != 0);
+            .compute_full_subgroups(have_f.f13.compute_full_subgroups != 0)
+            // lets the compile helper tell a driver cache hit from a compile
+            .pipeline_creation_cache_control(have_f.f13.pipeline_creation_cache_control != 0);
         let mut f2 = vk::PhysicalDeviceFeatures2::default().features(core);
         // SAFETY: query on a physical device of this instance.
         let have =
@@ -836,6 +838,7 @@ impl Gpu {
         let device = vk_try("vkCreateDevice", unsafe {
             instance.create_device(phys, &info, None)
         })?;
+        crate::compile_helper::set_cache_control(have_f.f13.pipeline_creation_cache_control != 0);
         if !fault_exts.is_empty() {
             super::fault::install(instance, &device, family, device_fault);
         }

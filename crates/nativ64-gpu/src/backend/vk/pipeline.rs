@@ -557,7 +557,7 @@ fn helper_cache_record(hash: u64) {
         for h in &g.0 {
             data.extend_from_slice(&h.to_le_bytes());
         }
-        let tmp = f.with_extension("helpers.tmp");
+        let tmp = f.with_extension(format!("helpers.{}.tmp", std::process::id()));
         if std::fs::write(&tmp, &data).and_then(|_| std::fs::rename(&tmp, f)).is_err() {
             log_once("the helper module sidecar could not be written".into());
         }
@@ -581,18 +581,19 @@ fn compile_slow(job: &Slow) -> Result<vk::Pipeline, String> {
             // in-process compile below.
             if words.len() > helper_words() && helper_enabled() {
                 let hash = module_hash(words);
-                // a module whose helper blob was merged into the persistent cache is
-                // re-created from that cache alone: a driver cache hit, no child process
+                let stage = crate::compile_helper::Stage {
+                    device: &job.device,
+                    cache: job.cache,
+                    layout: job.layout,
+                    words,
+                    required: *required,
+                    full: *full,
+                };
+                // a module whose helper blob reached the persistent cache is re-created from
+                // that cache alone, no child process; the sidecar outlives the cache file
+                // (a crash, a dropped or oversized cache), so only a real hit counts
                 if helper_cache_contains(hash) {
-                    if let Ok(p) = crate::compile_helper::pipeline_from_blob(
-                        &job.device,
-                        job.cache,
-                        job.layout,
-                        &[],
-                        words,
-                        *required,
-                        *full,
-                    ) {
+                    if let Some(p) = stage.cached() {
                         return Ok(p);
                     }
                 }
@@ -609,17 +610,13 @@ fn compile_slow(job: &Slow) -> Result<vk::Pipeline, String> {
                         words.len(),
                         rss_kib >> 10
                     );
-                    helper_cache_record(hash);
-                    crate::compile_helper::pipeline_from_blob(
-                        &job.device,
-                        job.cache,
-                        job.layout,
-                        &blob,
-                        words,
-                        *required,
-                        *full,
-                    )
-                    .ok()
+                    let (p, hit) = stage.from_blob(&blob).ok()?;
+                    if hit {
+                        helper_cache_record(hash);
+                    } else {
+                        log_once("the helper's blob was not a verified cache hit".into());
+                    }
+                    Some(p)
                 });
                 match via_helper {
                     Some(p) => return Ok(p),
@@ -3145,18 +3142,83 @@ mod tests {
             unsafe { gpu.device.destroy_pipeline_cache(own, None) };
             persisted
         };
-        let p = crate::compile_helper::pipeline_from_blob(
-            &gpu.device,
+        let stage = crate::compile_helper::Stage {
+            device: &gpu.device,
             cache,
-            bindless.layout,
-            &blob,
+            layout: bindless.layout,
+            words: &words,
+            required: 0,
+            full: false,
+        };
+        let (p, hit) = stage
+            .from_blob(&blob)
+            .expect("the pipeline re-created from the blob");
+        assert!(hit, "the child's blob is a driver cache hit");
+        let again = stage.cached().expect("the merged cache holds the pipeline");
+        unsafe { gpu.device.destroy_pipeline(again, None) };
+        assert_ne!(p, vk::Pipeline::null());
+        unsafe { gpu.device.destroy_pipeline(p, None) };
+    }
+
+    /// With static samplers the child must build the same two-set layout, or its blob misses.
+    #[test]
+    fn the_helper_blob_hits_a_layout_with_static_samplers() {
+        let _changes = gpu_changes_lock();
+        let Some(gpu) = gpu_or_skip() else { return };
+        if gpu.pipeline_cache() != vk::PipelineCache::null() {
+            return;
+        }
+        let bin = crate::compile_helper::helper_bin_path().expect("the helper bin");
+        std::env::set_var("NATIV64_COMPILE_HELPER_BIN", &bin);
+        let words = WRITER.to_vec();
+        let samplers = [crate::shader::resource::SamplerDesc {
+            address: [2, 2, 2],
+            mag_filter: 1,
+            min_filter: 1,
+            mip_filter: 2,
+            aniso_log2: 0,
+            compare: 0,
+            reduction: 0,
+            lod_bias: 0,
+            min_lod: 0,
+            max_lod: 4095,
+            border: 0,
+            depth: false,
+        }];
+        let (blob, _) = crate::compile_helper::compile_blob(
+            super::driver_vendor(),
             &words,
             0,
             false,
+            &samplers,
         )
-        .expect("the pipeline re-created from the blob");
-        assert_ne!(p, vk::Pipeline::null());
-        unsafe { gpu.device.destroy_pipeline(p, None) };
+        .expect("the helper returned a cache blob");
+        let mut bindless = test_bindless(&gpu);
+        let mut sampler_cache = crate::backend::vk::sampler::SamplerCache::new(&gpu);
+        let layout = bindless
+            .layouts(&samplers, &mut sampler_cache)
+            .expect("the layout of the static samplers")
+            .layout;
+        let cache = unsafe {
+            gpu.device
+                .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
+                .expect("a pipeline cache")
+        };
+        let stage = crate::compile_helper::Stage {
+            device: &gpu.device,
+            cache,
+            layout,
+            words: &words,
+            required: 0,
+            full: false,
+        };
+        assert!(stage.cached().is_none(), "an empty cache is a miss, not a compile");
+        let (p, hit) = stage.from_blob(&blob).expect("the pipeline");
+        assert!(hit, "the child built the parent's layout");
+        unsafe {
+            gpu.device.destroy_pipeline(p, None);
+            gpu.device.destroy_pipeline_cache(cache, None);
+        }
     }
 
     #[test]

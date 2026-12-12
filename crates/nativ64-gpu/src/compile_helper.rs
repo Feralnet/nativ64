@@ -20,6 +20,8 @@ use ash::vk;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 const MAGIC: u32 = 0x4834_4E43; // "CNH4"
 const VERSION: u32 = 2;
@@ -149,7 +151,7 @@ fn decode_response(b: &[u8]) -> Result<Vec<u8>, String> {
         return Err(format!("helper status {}", r32(4)));
     }
     let n = u64::from_le_bytes(b[8..16].try_into().unwrap()) as usize;
-    if b.len() < 16 + n {
+    if b.len() - 16 < n {
         return Err("short blob".into());
     }
     Ok(b[16..16 + n].to_vec())
@@ -296,56 +298,119 @@ pub fn compile_blob(
     decode_response(&out).ok().map(|b| (b, ru.ru_maxrss))
 }
 
-/// Re-creates the compute pipeline from the child's cache blob, with the parent's real
-/// `layout`. The blob is first merged into `cache` — the parent's persistent pipeline
-/// cache — so the entry is written to the cache file and a later run finds the pipeline
-/// there (no child at all); the creation below is then a driver cache hit.
-pub fn pipeline_from_blob(
-    device: &ash::Device,
-    cache: vk::PipelineCache,
-    layout: vk::PipelineLayout,
-    blob: &[u8],
-    words: &[u32],
-    required: u32,
-    full: bool,
-) -> Result<vk::Pipeline, String> {
-    unsafe {
-        let child_cache = device
-            .create_pipeline_cache(
+/// Whether the device has `pipelineCreationCacheControl`: without it a cache hit cannot be
+/// told from a compile.
+static CACHE_CONTROL: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_cache_control(on: bool) {
+    CACHE_CONTROL.store(on, Ordering::Relaxed);
+}
+
+/// `vkMergePipelineCaches` wants its destination externally synchronised.
+static MERGE: Mutex<()> = Mutex::new(());
+
+/// The compute pipeline of a request in the parent: its device, cache, layout and stage.
+pub struct Stage<'a> {
+    pub device: &'a ash::Device,
+    /// The persistent cache (null: the device has none).
+    pub cache: vk::PipelineCache,
+    pub layout: vk::PipelineLayout,
+    pub words: &'a [u32],
+    pub required: u32,
+    pub full: bool,
+}
+
+impl Stage<'_> {
+    fn create(
+        &self,
+        cache: vk::PipelineCache,
+        flags: vk::PipelineCreateFlags,
+    ) -> Result<vk::Pipeline, vk::Result> {
+        // SAFETY: the device, cache and layout are the caller's live ones; the module is
+        // destroyed before returning.
+        unsafe {
+            let module = self.device.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(self.words),
+                None,
+            )?;
+            let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                .required_subgroup_size(self.required);
+            let mut stage_info = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(module)
+                .name(c"main");
+            if self.full {
+                stage_info =
+                    stage_info.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
+            }
+            if self.required != 0 {
+                stage_info = stage_info.push_next(&mut size);
+            }
+            let info = vk::ComputePipelineCreateInfo::default()
+                .flags(flags)
+                .stage(stage_info)
+                .layout(self.layout);
+            let made = self.device.create_compute_pipelines(cache, &[info], None);
+            self.device.destroy_shader_module(module, None);
+            made.map(|p| p[0]).map_err(|(_, e)| e)
+        }
+    }
+
+    /// The pipeline if `cache` holds it: never compiles (`None` on a miss, or when a miss
+    /// cannot be told from a hit).
+    fn hit(&self, cache: vk::PipelineCache) -> Option<vk::Pipeline> {
+        if cache == vk::PipelineCache::null() || !CACHE_CONTROL.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.create(
+            cache,
+            vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED,
+        )
+        .ok()
+    }
+
+    /// The pipeline if the persistent cache holds it, without compiling.
+    pub fn cached(&self) -> Option<vk::Pipeline> {
+        self.hit(self.cache)
+    }
+
+    /// Re-creates the pipeline from the child's cache blob. The blob is first merged into the
+    /// persistent cache, so that it reaches the cache file and a later run finds the pipeline
+    /// there. The flag tells whether the creation was a verified cache hit; otherwise the
+    /// driver may have compiled it here.
+    pub fn from_blob(&self, blob: &[u8]) -> Result<(vk::Pipeline, bool), String> {
+        // SAFETY: a live device; the cache made here is destroyed below.
+        let child_cache = unsafe {
+            self.device.create_pipeline_cache(
                 &vk::PipelineCacheCreateInfo::default().initial_data(blob),
                 None,
             )
-            .map_err(|e| format!("vkCreatePipelineCache: {e}"))?;
-        let merged = device.merge_pipeline_caches(cache, &[child_cache]);
-        device.destroy_pipeline_cache(child_cache, None);
-        if let Err(e) = merged {
-            return Err(format!("vkMergePipelineCaches: {e}"));
         }
-        let module = device
-            .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None)
-            .map_err(|e| format!("vkCreateShaderModule: {e}"))?;
-        let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-            .required_subgroup_size(required);
-        let mut stage_info = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(module)
-            .name(c"main");
-        if full {
-            stage_info =
-                stage_info.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
+        .map_err(|e| format!("vkCreatePipelineCache: {e}"))?;
+        let mut cache = child_cache;
+        let mut merged = Ok(());
+        if self.cache != vk::PipelineCache::null() {
+            let _one = MERGE.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: two caches of this device.
+            merged = unsafe {
+                self.device
+                    .merge_pipeline_caches(self.cache, &[child_cache])
+            };
+            cache = self.cache;
         }
-        if required != 0 {
-            stage_info = stage_info.push_next(&mut size);
-        }
-        let info = vk::ComputePipelineCreateInfo::default()
-            .stage(stage_info)
-            .layout(layout);
-        let made = device.create_compute_pipelines(cache, &[info], None);
-        device.destroy_shader_module(module, None);
-        match made {
-            Ok(p) => Ok(p[0]),
-            Err((_, e)) => Err(format!("vkCreateComputePipelines: {e}")),
-        }
+        let made = match merged {
+            Err(e) => Err(format!("vkMergePipelineCaches: {e}")),
+            Ok(()) => match self.hit(cache) {
+                Some(p) => Ok((p, true)),
+                None => self
+                    .create(cache, vk::PipelineCreateFlags::empty())
+                    .map(|p| (p, false))
+                    .map_err(|e| format!("vkCreateComputePipelines: {e}")),
+            },
+        };
+        // SAFETY: made above, no longer used.
+        unsafe { self.device.destroy_pipeline_cache(child_cache, None) };
+        made
     }
 }
 
