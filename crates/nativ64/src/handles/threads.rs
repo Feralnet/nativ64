@@ -870,6 +870,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        nativ64_tsan,
+        ignore = "TSan delivers the suspend signal late, with a copy of the context: flaky crash"
+    )]
     fn running_thread_is_stopped_read_and_resumed() {
         use crate::seh::{CONTEXT_FLAGS_OFF, CONTEXT_RIP_OFF, CONTEXT_RSP_OFF, CONTEXT_SIZE};
         #[repr(align(16))]
@@ -1020,6 +1024,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        nativ64_tsan,
+        ignore = "TSan delivers the suspend signal late, with a copy of the context: flaky crash"
+    )]
     fn a_thread_is_never_stopped_holding_the_kernel_lock() {
         unsafe {
             let ev = create_event(None, false, false);
