@@ -11,16 +11,19 @@
 //! `NATIV64_COMPILE_HELPER_BIN`), or the current executable itself with
 //! `--nativ64-compile-helper` (how `nativ64-run` serves it). Protocol on stdin/stdout:
 //! request = magic, version, vendor, required subgroup size, full-subgroups flag, word
-//! count (u64), then the SPIR-V words (u32 LE); response = magic, status (0 ok), blob
+//! count, static sampler count, then the static samplers of set 1 (17 bytes each, so that the
+//! child builds the parent's pipeline layout) and the SPIR-V words (u32 LE); response = magic, status (0 ok), blob
 //! length (u64), then the cache blob.
 
+use crate::shader::resource::SamplerDesc;
 use ash::vk;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 const MAGIC: u32 = 0x4834_4E43; // "CNH4"
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+const SAMPLER_BYTES: usize = 17;
 
 /// One compile request: the module and the stage flags the parent would use.
 pub struct Request {
@@ -28,7 +31,43 @@ pub struct Request {
     pub vendor: u32,
     pub required: u32,
     pub full: bool,
+    /// The static samplers of the layout's set 1 (empty: the layout has set 0 only).
+    pub samplers: Vec<SamplerDesc>,
     pub words: Vec<u32>,
+}
+
+fn encode_sampler(d: &SamplerDesc, b: &mut Vec<u8>) {
+    b.extend_from_slice(&d.address);
+    b.extend_from_slice(&[
+        d.mag_filter,
+        d.min_filter,
+        d.mip_filter,
+        d.aniso_log2,
+        d.compare,
+        d.reduction,
+        d.border,
+        u8::from(d.depth),
+    ]);
+    b.extend_from_slice(&d.lod_bias.to_le_bytes());
+    b.extend_from_slice(&d.min_lod.to_le_bytes());
+    b.extend_from_slice(&d.max_lod.to_le_bytes());
+}
+
+fn decode_sampler(b: &[u8]) -> SamplerDesc {
+    SamplerDesc {
+        address: [b[0], b[1], b[2]],
+        mag_filter: b[3],
+        min_filter: b[4],
+        mip_filter: b[5],
+        aniso_log2: b[6],
+        compare: b[7],
+        reduction: b[8],
+        border: b[9],
+        depth: b[10] != 0,
+        lod_bias: i16::from_le_bytes([b[11], b[12]]),
+        min_lod: u16::from_le_bytes([b[13], b[14]]),
+        max_lod: u16::from_le_bytes([b[15], b[16]]),
+    }
 }
 
 pub fn encode_request(r: &Request) -> Vec<u8> {
@@ -40,9 +79,12 @@ pub fn encode_request(r: &Request) -> Vec<u8> {
     w32(r.required);
     w32(r.full as u32);
     w32(r.words.len() as u32);
-    w32(0); // reserved
+    w32(r.samplers.len() as u32);
+    for s in &r.samplers {
+        encode_sampler(s, &mut b);
+    }
     for w in &r.words {
-        w32(*w);
+        b.extend_from_slice(&w.to_le_bytes());
     }
     b
 }
@@ -63,7 +105,16 @@ pub fn decode_request(b: &[u8]) -> Result<Request, String> {
     let required = r32(12)?;
     let full = r32(16)? != 0;
     let n = r32(20)? as usize;
-    let body = b.get(28..).ok_or_else(|| "short words".to_string())?;
+    let ns = r32(24)? as usize;
+    let rest = b.get(28..).ok_or_else(|| "short samplers".to_string())?;
+    if rest.len() / SAMPLER_BYTES < ns {
+        return Err("short samplers".into());
+    }
+    let (sampler_bytes, body) = rest.split_at(ns * SAMPLER_BYTES);
+    let samplers = sampler_bytes
+        .chunks_exact(SAMPLER_BYTES)
+        .map(decode_sampler)
+        .collect();
     if body.len() / 4 < n {
         return Err("short words".into());
     }
@@ -75,6 +126,7 @@ pub fn decode_request(b: &[u8]) -> Result<Request, String> {
         vendor,
         required,
         full,
+        samplers,
         words,
     })
 }
@@ -178,12 +230,19 @@ impl Drop for ChildSlot {
 /// Compiles `words` in a child process and returns its pipeline cache blob with the child's
 /// peak resident memory (KiB, from `wait4`'s `ru_maxrss`): the child's compiler memory dies
 /// with it, and the peak tells how many children the box can run at once.
-pub fn compile_blob(vendor: u32, words: &[u32], required: u32, full: bool) -> Option<(Vec<u8>, i64)> {
+pub fn compile_blob(
+    vendor: u32,
+    words: &[u32],
+    required: u32,
+    full: bool,
+    samplers: &[SamplerDesc],
+) -> Option<(Vec<u8>, i64)> {
     let _slot = ChildSlot::take();
     let req = encode_request(&Request {
         vendor,
         required,
         full,
+        samplers: samplers.to_vec(),
         words: words.to_vec(),
     });
     let mut cmd = match child()? {
@@ -327,13 +386,18 @@ pub fn main() -> i32 {
             Ok(m) => m,
             Err(_) => return fail(4, "vk create"),
         };
-        // the runtime's bindless layout (set 0, push bytes): a module that declares
-        // descriptors crashes RADV when made with an empty layout
-        let bindless = match crate::backend::vk::bindless::Bindless::new(&gpu) {
+        // the parent's layout (set 0, the static samplers' set 1, push bytes): a module that
+        // declares descriptors crashes RADV when made with an empty layout, and another
+        // layout than the parent's is another cache key
+        let mut bindless = match crate::backend::vk::bindless::Bindless::new(&gpu) {
             Ok(b) => b,
             Err(_) => return fail(4, "bindless layout"),
         };
-        let layout = bindless.layout;
+        let mut sampler_cache = crate::backend::vk::sampler::SamplerCache::new(&gpu);
+        let layout = match bindless.layouts(&r.samplers, &mut sampler_cache) {
+            Ok(l) => l.layout,
+            Err(e) => return fail(4, &e),
+        };
         let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
             .required_subgroup_size(r.required);
         let mut stage_info = vk::PipelineShaderStageCreateInfo::default()
@@ -392,6 +456,20 @@ mod tests {
             vendor: 0x10DE,
             required: 64,
             full: true,
+            samplers: vec![SamplerDesc {
+                address: [1, 2, 6],
+                mag_filter: 1,
+                min_filter: 3,
+                mip_filter: 2,
+                aniso_log2: 4,
+                compare: 5,
+                reduction: 1,
+                lod_bias: -300,
+                min_lod: 7,
+                max_lod: 4095,
+                border: 2,
+                depth: true,
+            }],
             words: vec![0x0723_0203, 42, u32::MAX],
         };
         let back = decode_request(&encode_request(&r)).unwrap();
@@ -399,6 +477,7 @@ mod tests {
         assert_eq!(back.required, 64);
         assert!(back.full);
         assert_eq!(back.words, r.words);
+        assert_eq!(back.samplers, r.samplers);
     }
 
     #[test]
@@ -408,6 +487,7 @@ mod tests {
             vendor: 0,
             required: 0,
             full: false,
+            samplers: Vec::new(),
             words: vec![1],
         })[..20])
             .is_err());

@@ -106,6 +106,8 @@ enum Work {
         words: Vec<u32>,
         required: u32,
         full: bool,
+        /// The static samplers of `layout`'s set 1 (the helper child builds the same).
+        samplers: Vec<crate::shader::resource::SamplerDesc>,
     },
     Graphics(Box<Gfx>),
 }
@@ -571,6 +573,7 @@ fn compile_slow(job: &Slow) -> Result<vk::Pipeline, String> {
             words,
             required,
             full,
+            samplers,
         } => {
             // A module above the helper threshold is compiled by the child process; the
             // pipeline is re-created here from the child's cache blob (a driver cache hit
@@ -598,6 +601,7 @@ fn compile_slow(job: &Slow) -> Result<vk::Pipeline, String> {
                     words,
                     *required,
                     *full,
+                    samplers,
                 )
                 .and_then(|(blob, rss_kib)| {
                     eprintln!(
@@ -2736,6 +2740,7 @@ fn build_compute(
         words,
         required,
         full: full_subgroups,
+        samplers: static_samplers.clone(),
     };
     if deferred {
         return Ok(Made::Deferred(built, work));
@@ -3123,7 +3128,7 @@ mod tests {
         assert!(bin.is_file(), "{} missing", bin.display());
         std::env::set_var("NATIV64_COMPILE_HELPER_BIN", &bin);
         let (blob, rss) =
-            crate::compile_helper::compile_blob(super::driver_vendor(), &words, 0, false)
+            crate::compile_helper::compile_blob(super::driver_vendor(), &words, 0, false, &[])
                 .expect("the helper returned a cache blob");
         assert!(!blob.is_empty());
         assert!(rss > 0, "the child peak RSS was measured");
@@ -3214,6 +3219,7 @@ mod tests {
                 words,
                 required: 0,
                 full: false,
+                samplers: Vec::new(),
             },
             layout,
             device: gpu.device.clone(),
