@@ -1822,6 +1822,19 @@ impl<'a> Tr<'a> {
 
     /// The value at `addr` when `valid`, else 0.
     fn guarded_load(&mut self, addr: u32, valid: u32) -> R<u32> {
+        self.g.guarded_loads += 1;
+        if self.g.guarded_loads > self.g.inline_loads {
+            let tu = self.g.t_u32();
+            let func = match self.g.load_fn {
+                Some(f) => f,
+                None => {
+                    let f = self.g.m.id();
+                    self.g.load_fn = Some(f);
+                    f
+                }
+            };
+            return Ok(self.g.op(Op::FunctionCall, tu, &[func, valid, addr]));
+        }
         let tmp = self.tmp_var();
         let tu = self.g.t_u32();
         let zero = self.g.k(0);

@@ -141,7 +141,18 @@ pub struct Gen {
     dot4: bool,
     /// Raw function words at which to check the retained prefix again.
     size_check_at: usize,
+    /// Guarded loads emitted so far.
+    guarded_loads: usize,
+    /// Guarded loads kept inline; the following ones call `load_if`.
+    inline_loads: usize,
+    /// The id of `load_if`, once something calls it.
+    load_fn: Option<u32>,
 }
+
+/// The guarded loads a module keeps inline. The NVIDIA compiler's memory grows far faster than
+/// their number: a 228k-word compute module with about 2000 of them peaked at 6.3 GB, and under
+/// 600 MB with them behind a `DontInline` function. Small programs stay as they were.
+const INLINE_GUARDED_LOADS: usize = 256;
 
 impl Gen {
     fn new() -> Self {
@@ -167,7 +178,45 @@ impl Gen {
             initial_mode: crate::shader::native::DEFAULT_MODE,
             dot4: false,
             size_check_at: usize::MAX,
+            guarded_loads: 0,
+            inline_loads: INLINE_GUARDED_LOADS,
+            load_fn: None,
         }
+    }
+
+    /// Appends `u32 load_if(bool valid, u64 address)`, if something calls it: the dword at
+    /// `address` when `valid`, else 0.
+    fn finish_load_fn(&mut self) {
+        let Some(func) = self.load_fn else {
+            return;
+        };
+        let (tu, tb) = (self.t_u32(), self.t_bool());
+        let t64 = self.m.global(Op::TypeInt, None, &[64, 0]);
+        let fnty = self.m.global(Op::TypeFunction, None, &[tu, tb, t64]);
+        let ptr_ty = self.t_ptr(StorageClass::PhysicalStorageBuffer, tu);
+        let zero = self.k(0);
+        let [valid, addr, entry, then, merge, ptr, value, result] =
+            std::array::from_fn(|_| self.m.id());
+        let dont_inline = 2;
+        let words = [
+            inst(Op::Function, &[tu, func, dont_inline, fnty]),
+            inst(Op::FunctionParameter, &[tb, valid]),
+            inst(Op::FunctionParameter, &[t64, addr]),
+            inst(Op::Label, &[entry]),
+            inst(Op::SelectionMerge, &[merge, 0]),
+            inst(Op::BranchConditional, &[valid, then, merge]),
+            inst(Op::Label, &[then]),
+            inst(Op::ConvertUToPtr, &[ptr_ty, ptr, addr]),
+            // MemoryAccess Aligned, 4
+            inst(Op::Load, &[tu, value, ptr, 2, 4]),
+            inst(Op::Branch, &[merge]),
+            inst(Op::Label, &[merge]),
+            inst(Op::Phi, &[tu, result, value, then, zero, entry]),
+            inst(Op::ReturnValue, &[result]),
+            inst(Op::FunctionEnd, &[]),
+        ]
+        .concat();
+        self.m.add_function(&words);
     }
 
     fn check_size(&mut self, limit: usize) -> R<()> {
@@ -845,6 +894,8 @@ pub struct Host {
     pub mesh_alloc_counts: bool,
     /// `shaderIntegerDotProduct`: packed 4x8-bit dot products in one instruction.
     pub integer_dot: bool,
+    /// Guarded loads kept inline before the rest call a function (`INLINE_GUARDED_LOADS`).
+    pub inline_guarded_loads: usize,
 }
 
 impl Default for Host {
@@ -859,6 +910,7 @@ impl Default for Host {
             compute_derivatives: Some(ComputeDerivatives::Khr),
             mesh_alloc_counts: false,
             integer_dot: true,
+            inline_guarded_loads: INLINE_GUARDED_LOADS,
         }
     }
 }
@@ -967,6 +1019,7 @@ fn build<'a>(
     super::alu::check_initial_mode(f.mode).map_err(SpirvError::Unsupported)?;
     let mut g = Gen::new();
     g.size_check_at = host.max_module_words;
+    g.inline_loads = host.inline_guarded_loads;
     g.initial_mode = f.mode;
     g.dot4 = host.integer_dot;
     let (tu, tb) = (g.t_u32(), g.t_bool());
@@ -1161,6 +1214,7 @@ fn build<'a>(
         words.extend(inst(Op::FunctionEnd, &[]));
         t.g.m.add_function(&words);
     }
+    t.g.finish_load_fn();
     let mut samplers = Vec::new();
     let mut flags = (false, false, false);
     let mut pointers = Vec::new();

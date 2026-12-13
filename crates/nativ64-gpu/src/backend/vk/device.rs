@@ -365,6 +365,7 @@ impl Gpu {
             resource_min_lod: self.caps.resource_min_lod,
             compute_derivatives: self.caps.compute_derivatives,
             mesh_alloc_counts: self.mesh_alloc_counts,
+            ..Default::default()
         }
     }
 
