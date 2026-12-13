@@ -1000,6 +1000,24 @@ pub(super) fn pc_func(offset: &[&str], loads: &[&str], count: usize) -> Func {
     build(&c, 0, false, &EntryRegs::new().with_sgprs(8..12)).unwrap()
 }
 
+/// Same as `pc_func`, in a wave32 program (no line carries the `[w64]` prefix).
+pub(super) fn pc_func32(offset: &[&str], loads: &[&str], count: usize) -> Func {
+    let mut lines = vec![
+        "s_getpc_b64 s[6:7]",
+        "s_add_u32 s0, s0, 1",
+        "s_addc_u32 s1, s1, 0",
+    ];
+    lines.extend_from_slice(offset);
+    lines.extend_from_slice(loads);
+    let mut c = code(&lines);
+    assert!(c.len() <= 0x104);
+    c.resize(0x104, 0);
+    for k in 0..count {
+        c.extend((0x80000000 | k as u32).to_le_bytes());
+    }
+    build(&c, 0, true, &EntryRegs::new().with_sgprs(0..16).with_vgprs(0..8)).unwrap()
+}
+
 #[test]
 fn pc_relative_loads_use_bounded_constant_arrays() {
     let bounded = ["[w64] s_and_b32 s6, s8, 31", "[w64] s_lshl_b32 s6, s6, 2"];

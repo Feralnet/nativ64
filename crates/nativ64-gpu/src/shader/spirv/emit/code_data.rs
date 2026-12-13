@@ -2642,7 +2642,7 @@ impl Tr<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shader::spirv::tests::{pc_func, translate, PC_LANE_CARRY};
+    use crate::shader::spirv::tests::{pc_func, pc_func32, translate, PC_LANE_CARRY};
     use crate::shader::structure::structure;
 
     /// The address analysis alone, with no address left to a clamp.
@@ -2687,6 +2687,109 @@ mod tests {
             assert!(lineage(&f, *read).within(execs[0]), "{read:?}");
         }
         assert!(!lineage(&f, execs[0]).within(execs[1]));
+    }
+
+    #[test]
+    fn pc_relative_lineage_wave32_andn2_keeps_a_full_hi_half() {
+        // the `Some(&[lo]) if wave32` arm: a wave32 s_andn2 narrows exec_lo only and
+        // its lineage keeps hi = Const(u32::MAX), like exec_src of a wave32 reader
+        let lines = [
+            "v_mbcnt_lo_u32_b32 v2, -1, 0",
+            "v_cmp_lt_u32 vcc_lo, v2, v4",
+            "v_mov_b32 v1, s8",
+            "s_and_saveexec_b32 s10, vcc_lo",
+            "v_mov_b32 v1, s8",
+            "s_andn2_b32 exec_lo, s10, exec_lo",
+            "v_mov_b32 v1, s3",
+        ];
+        let f = pc_func32(&lines, &[], 1);
+        let execs: Vec<_> = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| i.instr.name() == "v_mov_b32")
+            .map(|i| exec_src(&f, i))
+            .collect();
+        for read in &execs[1..] {
+            assert!(lineage(&f, *read).within(execs[0]), "{read:?}");
+        }
+        assert!(!lineage(&f, execs[0]).within(execs[1]));
+    }
+
+    #[test]
+    fn pc_relative_lineage_andn2_follows_the_first_operand() {
+        // s_andn2_b64 exec, exec, s[2:3]: lanes come out of the current EXEC (srcs[0]),
+        // so the narrowed set chains through it; following srcs[1] (the saved mask of
+        // the removed lanes) would not reach the EXEC the reader was written under
+        let lines = [
+            "[w64] v_mbcnt_lo_u32_b32 v2, -1, 0",
+            "[w64] v_mbcnt_hi_u32_b32 v2, -1, v2",
+            "[w64] v_cmpx_gt_i32 9, v2",
+            "[w64] v_cmp_ne_u32 vcc, 0, v2",
+            "[w64] s_and_saveexec_b64 s[2:3], vcc",
+            "[w64] v_mov_b32 v1, s8",
+            "[w64] s_andn2_b64 exec, exec, s[2:3]",
+            "[w64] v_mov_b32 v0, s2",
+        ];
+        let f = pc_func(&lines, &[], 1);
+        let execs: Vec<_> = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| i.instr.name() == "v_mov_b32")
+            .map(|i| exec_src(&f, i))
+            .collect();
+        assert!(lineage(&f, execs[1]).within(execs[0]), "{:?}", execs[1]);
+        assert!(!lineage(&f, execs[0]).within(execs[1]));
+    }
+
+    #[test]
+    fn pc_relative_lineage_refuses_an_unrelated_saved_mask() {
+        // a saveexec of a vcc from a fresh compare, under a full EXEC that broke the
+        // chain to the covering write, is not within it
+        let lines = [
+            "[w64] v_mbcnt_lo_u32_b32 v2, -1, 0",
+            "[w64] v_mbcnt_hi_u32_b32 v2, -1, v2",
+            "[w64] v_cmpx_gt_i32 9, v2",
+            "[w64] v_mov_b32 v1, s8",
+            "[w64] s_mov_b64 exec, -1",
+            "[w64] v_cmp_ne_u32 vcc, 0, v2",
+            "[w64] s_and_saveexec_b64 s[2:3], vcc",
+            "[w64] v_mov_b32 v0, s2",
+        ];
+        let f = pc_func(&lines, &[], 1);
+        let execs: Vec<_> = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| i.instr.name() == "v_mov_b32")
+            .map(|i| exec_src(&f, i))
+            .collect();
+        assert!(!lineage(&f, execs[1]).within(execs[0]), "{:?}", execs[1]);
+    }
+
+    #[test]
+    fn pc_relative_lineage_refuses_an_s_or_restore() {
+        // restoring EXEC through s_or_b64 is not a narrowing the lineage follows
+        let lines = [
+            "[w64] v_mbcnt_lo_u32_b32 v2, -1, 0",
+            "[w64] v_mbcnt_hi_u32_b32 v2, -1, v2",
+            "[w64] v_cmpx_gt_i32 9, v2",
+            "[w64] v_mov_b32 v1, s8",
+            "[w64] v_cmp_ne_u32 vcc, 0, v2",
+            "[w64] s_and_saveexec_b64 s[2:3], vcc",
+            "[w64] s_or_b64 exec, exec, s[2:3]",
+            "[w64] v_mov_b32 v0, s2",
+        ];
+        let f = pc_func(&lines, &[], 1);
+        let execs: Vec<_> = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| i.instr.name() == "v_mov_b32")
+            .map(|i| exec_src(&f, i))
+            .collect();
+        assert!(!lineage(&f, execs[1]).within(execs[0]), "{:?}", execs[1]);
     }
 
     #[test]

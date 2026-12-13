@@ -1409,6 +1409,7 @@ ff03a2be0000f018	s_mov_b32 s34, 0x18f00000
 0004febe	[w64] s_mov_b64 exec, s[0:1]
 8112144a	v_add_nc_u32 v10, 1, v9
 027efe8a	[w64] s_andn2_b64 exec, s[2:3], exec
+7e02fe8a	[w64] s_andn2_b64 exec, exec, s[2:3]
 030084bf	s_cbranch_scc0 3
 060084bf	s_cbranch_scc0 6
 f6ff85bf	s_cbranch_scc1 -10
