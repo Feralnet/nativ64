@@ -16,8 +16,8 @@
 //! length (u64), then the cache blob.
 //!
 //! A child dies with its parent, is preferred by the OOM killer and is killed after
-//! `NATIV64_COMPILE_HELPER_TIMEOUT_S` (default 1800). One killed that way (or by the OOM
-//! killer) is not compiled in process: the parent would pay the memory or the time that the
+//! `NATIV64_COMPILE_HELPER_TIMEOUT_S` (default 1800), or when the memory limit of the cgroup is
+//! about to be reached. One killed that way is not compiled in process: the parent would pay the memory or the time that the
 //! child could not.
 
 use crate::shader::resource::SamplerDesc;
@@ -272,20 +272,90 @@ fn peak_rss_kib(pid: libc::pid_t) -> i64 {
         .unwrap_or(0)
 }
 
-/// Sends the request and reads the whole answer, killing the child at `limit`; reaps it and
-/// returns its output, wait status, peak resident size (KiB, sampled) and whether the limit
-/// was hit.
+/// What the cgroup must keep free of a helper child: below it the child is killed before the
+/// kernel's OOM killer acts, which may take the parent too and only comes once swap is full.
+const CGROUP_MARGIN: u64 = 768 << 20;
+
+/// The memory files of the cgroup the game runs in.
+struct Cgroup {
+    dir: PathBuf,
+    /// `memory.max` plus `memory.swap.max`.
+    limit: u64,
+}
+
+impl Cgroup {
+    /// `None` outside a cgroup with a memory limit (or with unlimited swap).
+    fn current() -> Option<Cgroup> {
+        let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+        let path = own.lines().find_map(|l| l.strip_prefix("0::/"))?;
+        let dir = PathBuf::from("/sys/fs/cgroup").join(path);
+        let limit = read_u64(&dir, "memory.max")?;
+        let swap = read_u64(&dir, "memory.swap.max")?;
+        Some(Cgroup {
+            limit: limit.saturating_add(swap),
+            dir,
+        })
+    }
+
+    /// Whether what cannot be reclaimed (all but the files' page cache) has reached the limit
+    /// less the margin.
+    fn full(&self) -> bool {
+        let (Some(ram), Some(stat)) = (
+            read_u64(&self.dir, "memory.current"),
+            std::fs::read_to_string(self.dir.join("memory.stat")).ok(),
+        ) else {
+            return false;
+        };
+        let swap = read_u64(&self.dir, "memory.swap.current").unwrap_or(0);
+        over_budget(ram, swap, &stat, self.limit)
+    }
+}
+
+fn read_u64(dir: &std::path::Path, file: &str) -> Option<u64> {
+    std::fs::read_to_string(dir.join(file))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// `stat` is `memory.stat`: its `file` counts shared memory, which only swap can take.
+fn over_budget(ram: u64, swap: u64, stat: &str, limit: u64) -> bool {
+    let field = |name: &str| {
+        stat.lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let reclaimable = field("file").saturating_sub(field("shmem"));
+    ram.saturating_sub(reclaimable).saturating_add(swap) > limit.saturating_sub(CGROUP_MARGIN)
+}
+
+/// What a supervised child left.
+struct Ended {
+    out: Vec<u8>,
+    status: libc::c_int,
+    /// Sampled peak resident size (KiB).
+    peak_kib: i64,
+    /// Killed here: at the time limit, or for the cgroup's memory.
+    late: bool,
+    full: bool,
+}
+
+/// Sends the request and reads the whole answer, killing the child at `limit` or when the
+/// cgroup is full, then reaps it.
 fn supervise(
     mut ch: std::process::Child,
     req: &[u8],
     limit: Duration,
-) -> Result<(Vec<u8>, libc::c_int, i64, bool), ChildError> {
+) -> Result<Ended, ChildError> {
     let pid = ch.id() as libc::pid_t;
     let (done, timer) = channel::<()>();
     let watchdog = std::thread::Builder::new()
         .name("n64-helper-watch".into())
         .spawn(move || {
             let start = Instant::now();
+            let cgroup = Cgroup::current();
+            let mut full = false;
             let mut peak = 0;
             let mut late = false;
             while matches!(
@@ -293,13 +363,14 @@ fn supervise(
                 Err(RecvTimeoutError::Timeout)
             ) {
                 peak = peak.max(peak_rss_kib(pid));
-                if !late && start.elapsed() >= limit {
-                    late = true;
+                late |= start.elapsed() >= limit;
+                full |= cgroup.as_ref().is_some_and(Cgroup::full);
+                if late || full {
                     // SAFETY: our child, not reaped before this thread is joined.
                     unsafe { libc::kill(pid, libc::SIGKILL) };
                 }
             }
-            (late, peak)
+            (late, full, peak)
         });
     if watchdog.is_err() {
         let _ = ch.kill();
@@ -316,15 +387,21 @@ fn supervise(
     }
     wait_exit(pid);
     drop(done);
-    let (late, peak) = watchdog
+    let (late, full, peak_kib) = watchdog
         .ok()
         .and_then(|w| w.join().ok())
-        .unwrap_or((false, 0));
-    let mut st: libc::c_int = 0;
+        .unwrap_or((false, false, 0));
+    let mut status: libc::c_int = 0;
     loop {
         // SAFETY: a plain out-parameter of our own child.
-        if unsafe { libc::waitpid(pid, &mut st, 0) } == pid {
-            return Ok((out, st, peak, late));
+        if unsafe { libc::waitpid(pid, &mut status, 0) } == pid {
+            return Ok(Ended {
+                out,
+                status,
+                peak_kib,
+                late,
+                full,
+            });
         }
         let e = std::io::Error::last_os_error();
         if e.kind() != std::io::ErrorKind::Interrupted {
@@ -390,6 +467,12 @@ pub fn compile_blob(
         samplers: samplers.to_vec(),
         words: words.to_vec(),
     });
+    if let Some(dir) = std::env::var_os("NATIV64_DUMP_MODULES") {
+        let name = format!("{}-{}.req", words.len(), req.len());
+        if let Err(e) = std::fs::write(PathBuf::from(dir).join(name), &req) {
+            eprintln!("nativ64-gpu: NATIV64_DUMP_MODULES: {e}");
+        }
+    }
     let mut cmd = command().ok_or_else(|| ChildError::Failed("no helper binary".into()))?;
     let debug = std::env::var_os("NATIV64_COMPILE_HELPER_DEBUG").is_some();
     let ch = cmd
@@ -403,7 +486,13 @@ pub fn compile_blob(
         })
         .spawn()
         .map_err(|e| ChildError::Failed(format!("spawn: {e}")))?;
-    let (out, st, peak_kib, late) = supervise(ch, &req, timeout())?;
+    let Ended {
+        out,
+        status: st,
+        peak_kib,
+        late,
+        full,
+    } = supervise(ch, &req, timeout())?;
     if debug {
         eprintln!(
             "nativ64-compile-helper: child status {st}, {} bytes out, peak RSS {} MiB",
@@ -414,6 +503,11 @@ pub fn compile_blob(
     if libc::WIFSIGNALED(st) && libc::WTERMSIG(st) == libc::SIGKILL {
         return Err(ChildError::Killed(if late {
             "helper killed at its time limit".into()
+        } else if full {
+            format!(
+                "helper killed: the module does not fit in the memory limit, peak RSS {} MiB",
+                peak_kib >> 10
+            )
         } else {
             format!(
                 "helper killed (out of memory?), peak RSS {} MiB",
@@ -742,7 +836,9 @@ mod tests {
 
     #[test]
     fn a_child_past_its_time_limit_is_killed_and_reaped() {
-        let (_, st, _, late) = supervise(
+        let Ended {
+            status: st, late, ..
+        } = supervise(
             sh("exec sleep 30"),
             &vec![0u8; 1 << 20],
             Duration::from_millis(200),
@@ -754,9 +850,23 @@ mod tests {
 
     #[test]
     fn a_child_that_ends_in_time_is_not_late() {
-        let (out, st, _, late) = supervise(sh("cat"), b"abc", Duration::from_secs(30)).unwrap();
+        let Ended {
+            out,
+            status: st,
+            late,
+            ..
+        } = supervise(sh("cat"), b"abc", Duration::from_secs(30)).unwrap();
         assert!(!late);
         assert_eq!(out, b"abc");
         assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0);
+    }
+
+    #[test]
+    fn only_what_cannot_be_reclaimed_fills_the_cgroup() {
+        const G: u64 = 1 << 30;
+        let stat = format!("anon {}\nfile {}\nshmem {}\n", 6 * G, 3 * G, G);
+        // 10 GiB of RAM of which 2 are clean files, 4 of swap: 12 of 16
+        assert!(!over_budget(10 * G, 4 * G, &stat, 16 * G));
+        assert!(over_budget(10 * G, 8 * G, &stat, 16 * G));
     }
 }
