@@ -838,7 +838,7 @@ fn discard_old(f: &Func) -> Vec<bool> {
             let mut k = 0;
             while let Some((v, covers)) = pending.get(k).cloned() {
                 k += 1;
-                if k > 256 {
+                if k > 1024 {
                     return false;
                 }
                 for reader in &readers[v.0 as usize] {
@@ -1050,6 +1050,18 @@ pub(super) fn lineage(f: &Func, exec: Option<Exec>) -> Lineage {
                 if i.instr.name().starts_with("v_cmpx_") {
                     l.limits.extend(cmpx_limit(i));
                     cur = exec_src(f, i);
+                } else if i.instr.name().starts_with("s_and_saveexec_") {
+                    // the new EXEC is the mask ANDed with the old one
+                    cur = exec_src(f, i);
+                } else if i.instr.name().starts_with("s_andn2_b") {
+                    // lanes are only taken out of the first operand
+                    cur = match i.srcs.first().map(Vec::as_slice) {
+                        Some(&[lo]) if i.instr.wave32 => {
+                            Some((restored(f, lo), Src::Const(u32::MAX)))
+                        }
+                        Some(&[lo, hi]) => Some((restored(f, lo), restored(f, hi))),
+                        _ => None,
+                    };
                 }
             }
         }
@@ -2646,6 +2658,35 @@ mod tests {
         structure(f)
             .ok()
             .is_some_and(|st| translate(f, &st).is_ok())
+    }
+
+    #[test]
+    fn pc_relative_lineage_follows_masks_that_only_take_lanes_out() {
+        // a write under `outer` covers a read under a saveexec of it, or under what is left
+        // of the saved copy once those lanes are removed
+        let lines = [
+            "[w64] v_mbcnt_lo_u32_b32 v2, -1, 0",
+            "[w64] v_mbcnt_hi_u32_b32 v2, -1, v2",
+            "[w64] v_cmpx_gt_i32 9, v2",
+            "[w64] v_mov_b32 v1, s8",
+            "[w64] v_cmp_ne_u32 vcc, 0, v2",
+            "[w64] s_and_saveexec_b64 s[2:3], vcc",
+            "[w64] v_mov_b32 v1, s8",
+            "[w64] s_andn2_b64 exec, s[2:3], exec",
+            "[w64] v_mov_b32 v0, s2",
+        ];
+        let f = pc_func(&lines, &[], 1);
+        let execs: Vec<_> = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| i.instr.name() == "v_mov_b32")
+            .map(|i| exec_src(&f, i))
+            .collect();
+        for read in &execs[1..] {
+            assert!(lineage(&f, *read).within(execs[0]), "{read:?}");
+        }
+        assert!(!lineage(&f, execs[0]).within(execs[1]));
     }
 
     #[test]

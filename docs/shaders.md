@@ -1421,7 +1421,9 @@ the address would keep it.
 
 A lane that keeps the address is harmless when a later whole write covers it before any
 read: a reader whose EXEC is within that write's sees the new value. EXEC inclusion follows
-`v_cmpx`, `s_and` / `s_andn2` / `s_or` / `s_xor` of masks, `*_saveexec` and loop phis. The
+`v_cmpx`, `s_and` / `s_andn2` / `s_or` / `s_xor` of masks, `*_saveexec` and loop phis. In
+wave32 programs it follows `v_cmpx`, `s_and_saveexec` and `s_andn2`, which only take lanes
+out of an EXEC. The walk over one value's readers stops after 1024 values. The
 cover is dropped across a phi where its EXEC could be computed again. This is the usual
 case of a table address in a loop body whose register is reused by the next trip.
 
