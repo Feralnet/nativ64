@@ -143,16 +143,19 @@ pub struct Gen {
     size_check_at: usize,
     /// Guarded loads emitted so far.
     guarded_loads: usize,
-    /// Guarded loads kept inline; the following ones call `load_if`.
+    /// Guarded loads kept inline; the following ones call `load_if` (`usize::MAX`: all inline).
     inline_loads: usize,
     /// The id of `load_if`, once something calls it.
     load_fn: Option<u32>,
 }
 
-/// The guarded loads a module keeps inline. The NVIDIA compiler's memory grows far faster than
-/// their number: a 228k-word compute module with about 2000 of them peaked at 6.3 GB, and under
-/// 600 MB with them behind a `DontInline` function. Small programs stay as they were.
+/// The guarded loads a module keeps inline when it is translated again (`Host`): a 228k-word
+/// compute module with about 1200 of them peaked at 6.3 GB in the NVIDIA compiler, and at
+/// 400 MB with those past this many behind a `DontInline` function.
 const INLINE_GUARDED_LOADS: usize = 256;
+/// Only modules under this size are translated again. The calls are the wrong trade in the
+/// giant ones: a 1.6M-word module with 4800 of them took over 10 GB, against 3.7 GB inline.
+const OUTLINE_BELOW_WORDS: usize = 600_000;
 
 impl Gen {
     fn new() -> Self {
@@ -179,7 +182,7 @@ impl Gen {
             dot4: false,
             size_check_at: usize::MAX,
             guarded_loads: 0,
-            inline_loads: INLINE_GUARDED_LOADS,
+            inline_loads: usize::MAX,
             load_fn: None,
         }
     }
@@ -894,8 +897,10 @@ pub struct Host {
     pub mesh_alloc_counts: bool,
     /// `shaderIntegerDotProduct`: packed 4x8-bit dot products in one instruction.
     pub integer_dot: bool,
-    /// Guarded loads kept inline before the rest call a function (`INLINE_GUARDED_LOADS`).
+    /// A module with more guarded loads than this, and under `outline_below_words` with all of
+    /// them inline, is translated again with the loads past this many calling a function.
     pub inline_guarded_loads: usize,
+    pub outline_below_words: usize,
 }
 
 impl Default for Host {
@@ -911,6 +916,7 @@ impl Default for Host {
             mesh_alloc_counts: false,
             integer_dot: true,
             inline_guarded_loads: INLINE_GUARDED_LOADS,
+            outline_below_words: OUTLINE_BELOW_WORDS,
         }
     }
 }
@@ -1005,6 +1011,25 @@ fn build<'a>(
     lanes: Option<u32>,
     host: Host,
 ) -> Result<Built, SpirvError> {
+    let mut loads = 0;
+    let built = build_once(f, s, io, lanes, host, usize::MAX, &mut loads)?;
+    if loads > host.inline_guarded_loads && built.0.len() < host.outline_below_words {
+        let limit = host.inline_guarded_loads;
+        return build_once(f, s, io, lanes, host, limit, &mut loads);
+    }
+    Ok(built)
+}
+
+/// One translation, keeping `inline_loads` guarded loads inline; `loads` receives their number.
+fn build_once<'a>(
+    f: &'a Func,
+    s: &'a Structured,
+    io: Option<&'a StageIo>,
+    lanes: Option<u32>,
+    host: Host,
+    inline_loads: usize,
+    loads: &mut usize,
+) -> Result<Built, SpirvError> {
     if rank_width(f, s) != 0 {
         let width = rank_width(f, s);
         let full = match io {
@@ -1019,7 +1044,7 @@ fn build<'a>(
     super::alu::check_initial_mode(f.mode).map_err(SpirvError::Unsupported)?;
     let mut g = Gen::new();
     g.size_check_at = host.max_module_words;
-    g.inline_loads = host.inline_guarded_loads;
+    g.inline_loads = inline_loads;
     g.initial_mode = f.mode;
     g.dot4 = host.integer_dot;
     let (tu, tb) = (g.t_u32(), g.t_bool());
@@ -1215,6 +1240,7 @@ fn build<'a>(
         t.g.m.add_function(&words);
     }
     t.g.finish_load_fn();
+    *loads = t.g.guarded_loads;
     let mut samplers = Vec::new();
     let mut flags = (false, false, false);
     let mut pointers = Vec::new();

@@ -3,8 +3,8 @@
 //! subset the stage emits, against a synthetic memory: the interpreter panics on a read of
 //! memory the test did not map, so a wrong address fails instead of reading zero.
 use super::vm::Vm;
-use crate::shader::spirv::Host;
 use super::*;
+use crate::shader::spirv::Host;
 
 /// The tag the table entry carries in its first dword (`s_load` of a descriptor).
 const TAG: u32 = 1_464_161_902;
@@ -650,14 +650,15 @@ fn old_descriptor_word_buffer_load(lane_branch: bool) -> ParsedShader {
     ps_tables(&lines)
 }
 
-/// Past the inline limit, guarded loads call one `load_if` function; a module under it is
-/// the same as without a limit.
+/// Past the inline limit, a small module's guarded loads call one `load_if` function; under the
+/// limit, or past the size where they stay inline, it is the same as without a limit.
 #[test]
 fn guarded_loads_past_the_limit_call_one_function() {
     let p = old_descriptor_word_buffer_load(false);
-    let words = |limit: usize| {
+    let words = |limit: usize, below: usize| {
         let host = Host {
             inline_guarded_loads: limit,
+            outline_below_words: below,
             ..Host::default()
         };
         let t = io::translate_stage_on(&p, &[], None, 64, host).unwrap();
@@ -672,9 +673,11 @@ fn guarded_loads_past_the_limit_call_one_function() {
         }
         n
     };
-    let inline = words(usize::MAX);
-    assert_eq!(words(Host::default().inline_guarded_loads), inline);
-    let out = words(0);
+    let all = usize::MAX;
+    let inline = words(all, all);
+    assert_eq!(words(Host::default().inline_guarded_loads, all), inline);
+    assert_eq!(words(0, inline.len()), inline);
+    let out = words(0, all);
     assert!(count(&out, spirv::Op::FunctionCall) > count(&inline, spirv::Op::FunctionCall));
     assert_eq!(
         count(&out, spirv::Op::Function),
