@@ -2027,6 +2027,38 @@ pub(super) mod tests {
         assert_eq!(pixel(&r, 8, 4), [255, 0, 0, 255]);
     }
 
+    /// A driver compile that does not end holds the whole compile budget: the replay thread,
+    /// which only translates when compiles are deferred, must not queue behind it.
+    #[test]
+    fn a_stuck_compile_does_not_block_the_replay_thread() {
+        use super::super::pipeline::{hold_compile_budget, TEST_ASYNC_WORDS};
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        TEST_ASYNC_WORDS.with(|c| c.set(0));
+        let mut b = VkBackend::new(&g);
+        TEST_ASYNC_WORDS.with(|c| c.set(usize::MAX));
+        let target = texture(16, 8, 28, 1);
+        let handle = rtv(target);
+        let verts = title_memory(&floats(&QUAD));
+        let mut list = quad_list(quad_pipeline(), handle, verts, 19);
+        list.push(draw(4));
+        let permit = hold_compile_budget();
+        let (done, waited) = std::sync::mpsc::channel::<()>();
+        // released at the end of the execute, or after 20 s so that a failure is not a hang
+        let holder = std::thread::spawn(move || {
+            let timeout = waited.recv_timeout(std::time::Duration::from_secs(20));
+            drop(permit);
+            timeout.is_ok()
+        });
+        b.execute(&[list]);
+        let _ = done.send(());
+        assert!(
+            holder.join().unwrap(),
+            "execute waited for the compile budget"
+        );
+        assert_eq!(b.stats.drawn, 0, "{:?}", b.stats);
+    }
+
     #[test]
     fn an_indexed_quad_draw_rewrites_the_indices_it_reads() {
         let _changes = crate::backend::vk::tests::gpu_changes_lock();

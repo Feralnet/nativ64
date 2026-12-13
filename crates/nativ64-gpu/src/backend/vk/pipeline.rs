@@ -297,6 +297,7 @@ impl Worker {
                                 }
                             }
                         }
+                        log_large_compile(job.key.0, &mut job.work);
                         let t0 = Instant::now();
                         let rss = resident_kib();
                         let made = loaded.and_then(|()| match &job.work {
@@ -486,6 +487,12 @@ struct CompileBudget {
 }
 
 struct Permit(usize);
+
+/// The whole in-process budget, as one compile that takes forever holds it.
+#[cfg(test)]
+pub(super) fn hold_compile_budget() -> impl Drop + Send {
+    CompileBudget::acquire(CompileBudget::limit())
+}
 
 impl CompileBudget {
     fn state() -> &'static (Mutex<CompileBudget>, Condvar) {
@@ -688,6 +695,44 @@ fn helper_cache_record(hash: u64) {
             log_once("the helper module sidecar could not be written".into());
         }
     }
+}
+
+/// Jobs at least this many words are named when the driver starts on them: a compile that
+/// never ends is then the one with no "compiled in" line.
+const LOG_COMPILE_WORDS: usize = 64 * 1024;
+
+/// Names a large job before its compile, and dumps a graphics pipeline's modules where
+/// `NATIV64_DUMP_MODULES` says (the helper path dumps its own compute modules).
+fn log_large_compile(serial: u64, work: &mut Work) {
+    let size = work.size();
+    if size < LOG_COMPILE_WORDS {
+        return;
+    }
+    let Work::Graphics(g) = work else {
+        eprintln!("nativ64-gpu: compiling compute pipeline {serial} ({size} words)");
+        return;
+    };
+    let dir = std::env::var_os("NATIV64_DUMP_MODULES").map(std::path::PathBuf::from);
+    let first = if g.mesh { "mesh" } else { "vertex" };
+    let stages = [
+        (first, Some(&g.vs)),
+        ("pixel", g.ps.as_ref()),
+        ("rectangle", g.gs.as_ref()),
+        ("amplification", g.task.as_ref()),
+    ];
+    let mut line = String::new();
+    for (name, words) in stages {
+        let Some(words) = words else { continue };
+        let hash = module_hash(words);
+        line += &format!(" {name} {hash:016x} {} words", words.len());
+        if let Some(dir) = &dir {
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            if let Err(e) = std::fs::write(dir.join(format!("{hash:016x}.spv")), bytes) {
+                eprintln!("nativ64-gpu: NATIV64_DUMP_MODULES: {e}");
+            }
+        }
+    }
+    eprintln!("nativ64-gpu: compiling graphics pipeline {serial}:{line}");
 }
 
 /// The driver's compile of a deferred compute module (the worker thread).
@@ -1205,8 +1250,11 @@ impl<'g> Pipelines<'g> {
             }
             // a prefetch compile counts against the same in-flight budget as the slow lane's:
             // the world's first frames queue hundreds of modules and the batch used to add
-            // unbounded driver-compiler memory on top of it
-            let _permit = CompileBudget::acquire(PREFETCH_WORDS);
+            // unbounded driver-compiler memory on top of it. With every compile deferred this
+            // thread only translates, and must not queue for the budget: a compile thread
+            // holds it for as long as the driver takes (over ten minutes for one graphics
+            // pipeline), and the replay thread froze behind it
+            let _permit = (async_words != 0).then(|| CompileBudget::acquire(PREFETCH_WORDS));
             compile(gpu, &layouts, job, &[])
         };
         if workers == 1 {
