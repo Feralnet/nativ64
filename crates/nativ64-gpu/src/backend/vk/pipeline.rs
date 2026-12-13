@@ -276,6 +276,8 @@ impl Worker {
                         // the permit first: a job waiting for it holds no words in memory
                         let permit = if helper_bound(&job.work) {
                             Slot::Helper(HelperBudget::acquire(job.work.size()))
+                        } else if long_graphics(&job.work) {
+                            Slot::OwnThread
                         } else {
                             Slot::InProcess(CompileBudget::acquire(job.work.size()))
                         };
@@ -614,6 +616,32 @@ impl Drop for HelperPermit {
 enum Slot {
     InProcess(Permit),
     Helper(HelperPermit),
+    /// A long graphics compile: its lane's single thread is the only bound.
+    OwnThread,
+}
+
+/// Graphics pipelines of more words than this get a lane of their own, outside the
+/// `CompileBudget`: NVIDIA took half an hour for one of 477k words (a mesh shader with
+/// thousands of group barriers) while every other compile waited behind it. Those of 380k
+/// words took 40 s.
+const LONG_GRAPHICS_WORDS: usize = 400 * 1024;
+
+/// Whether the job, spooled or not, is a graphics pipeline for the lane of its own.
+fn long_graphics(job: &Work) -> bool {
+    let work = match job {
+        Work::Spooled { work, .. } => work,
+        work => work,
+    };
+    lane(matches!(work, Work::Graphics(_)), job.size()) == 2
+}
+
+/// The lane of a deferred module: ordinary, giant or long graphics.
+fn lane(graphics: bool, words: usize) -> usize {
+    if graphics && words > LONG_GRAPHICS_WORDS {
+        2
+    } else {
+        usize::from(words > GIANT_WORDS)
+    }
 }
 
 /// Whether this job's compute module goes to the out-of-process helper.
@@ -897,9 +925,10 @@ struct Entry {
 pub struct Pipelines<'g> {
     gpu: &'g Gpu,
     map: HashMap<Key, Entry>,
-    /// Made on first use: one for the modules up to `GIANT_WORDS`, one for those above, so
+    /// Made on first use: one for the modules up to `GIANT_WORDS`, one for those above, one
+    /// for the long graphics pipelines (`lane`), so
     /// that a module the driver takes ten minutes for holds back none of the others.
-    worker: [Option<Worker>; 2],
+    worker: [Option<Worker>; 3],
     /// A compute module above this many words is made by the worker.
     async_words: usize,
     /// Milliseconds the replay thread has waited for the slow compiler so far.
@@ -923,7 +952,7 @@ impl<'g> Pipelines<'g> {
         Pipelines {
             gpu,
             map: HashMap::default(),
-            worker: [None, None],
+            worker: [None, None, None],
             async_words: async_words(),
             waited: 0,
             evicted: HashSet::default(),
@@ -1085,13 +1114,15 @@ impl<'g> Pipelines<'g> {
             }
             Ok(Made::Deferred(b, work)) => {
                 let n = work.size();
-                let lane = usize::from(n > GIANT_WORDS);
+                let lane = lane(matches!(work, Work::Graphics(_)), n);
                 if self.worker[lane].is_none() {
                     // the giants get several threads: their modules go to helper children
                     // bounded by the helper budget, so they compile in parallel; the rest
                     // share the spare cores, but one while a burst is queuing behind them
                     // (each driver compile holds hundreds of MB of host memory)
-                    let threads = if lane == 1 {
+                    let threads = if lane == 2 {
+                        1
+                    } else if lane == 1 {
                         parallel::workers().min(helper_threads())
                     } else if QUEUED[0].load(Ordering::Relaxed) > BURST_BACKLOG {
                         1
@@ -3401,6 +3432,14 @@ mod size_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_long_graphics_pipeline_has_a_lane_of_its_own() {
+        assert_eq!(super::lane(true, 477_367), 2);
+        assert_eq!(super::lane(true, 380_000), 0);
+        assert_eq!(super::lane(false, 477_367), 0);
+        assert_eq!(super::lane(false, super::GIANT_WORDS + 1), 1);
+    }
+
     use super::{join_limit_of, join_within};
     use std::time::{Duration, Instant};
 
