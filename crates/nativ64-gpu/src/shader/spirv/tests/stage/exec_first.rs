@@ -34,6 +34,13 @@ fn a_first_lane_after_a_skip_elects_over_both_halves_of_each_wave() {
         let t = io::translate_stage(&p, &[], None, sg).unwrap_or_else(|e| panic!("{sg}: {e}"));
         validate(&t.words);
         let Some(g) = device() else { continue };
+        // Run only at a subgroup size the device may use: a wider translation assumes the
+        // host subgroup stands for the whole console wave, which narrower hardware
+        // subgroups cannot honour (production always translates at the device's size).
+        let (min, max) = g.subgroup_sizes;
+        if !(min..=max).contains(&sg) {
+            continue;
+        }
         let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (out, _) = g
             .run_stage(&t.words, [1, 1, 1], &[], &[], &[], 256)
