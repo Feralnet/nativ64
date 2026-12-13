@@ -423,8 +423,7 @@ impl Work {
         let mut modules = self.modules();
         let parts: Vec<_> = modules.iter().map_while(|m| super::spool::put(m)).collect();
         if parts.is_empty() || parts.len() != modules.len() {
-            // what was written is read back, so that the file can empty
-            parts.into_iter().for_each(|p| drop(super::spool::take(p)));
+            // dropping what was written releases it
             return;
         }
         modules.iter_mut().for_each(|m| **m = Vec::new());
@@ -437,7 +436,7 @@ impl Work {
         let Work::Spooled { parts, work, .. } = self else {
             return Ok(());
         };
-        let words: Vec<_> = parts.drain(..).map(super::spool::take).collect();
+        let words: Vec<_> = parts.drain(..).map(super::spool::Spooled::take).collect();
         let words = words.into_iter().collect::<Result<Vec<_>, _>>()?;
         let mut work = std::mem::replace(&mut **work, Work::empty());
         for (m, w) in work.modules().into_iter().zip(words) {
@@ -612,15 +611,17 @@ enum Slot {
 
 /// Whether this job's compute module goes to the out-of-process helper.
 fn helper_bound(work: &Work) -> bool {
-    if !helper_enabled() {
-        return false;
-    }
-    match work {
-        Work::Compute { words, .. } => words.len() > helper_words(),
-        // a raw module is deferred whole precisely because it is giant
-        Work::ComputeRaw { bytes, .. } => bytes.len() / 4 > helper_words(),
-        Work::Graphics(_) | Work::Spooled { .. } => false,
-    }
+    helper_enabled() && compute_above(work, helper_words())
+}
+
+/// Whether the job, spooled or not, is a compute module of more than `words` words.
+fn compute_above(job: &Work, words: usize) -> bool {
+    let work = match job {
+        Work::Spooled { work, .. } => work,
+        work => work,
+    };
+    // a spooled job's inner `work` has its words written out: only `job` knows the size
+    matches!(work, Work::Compute { .. } | Work::ComputeRaw { .. }) && job.size() > words
 }
 
 /// FNV-1a over the module's words and their count: the sidecar's key of a helper-compiled
@@ -3151,6 +3152,18 @@ pub fn srgb_twin(dxgi: u32) -> Option<u32> {
 
 #[cfg(test)]
 mod a8_tests {
+    #[test]
+    fn a_spooled_compute_job_is_still_helper_bound() {
+        let spooled = |work| super::Work::Spooled {
+            size: 100,
+            parts: Vec::new(),
+            work: Box::new(work),
+        };
+        assert!(super::compute_above(&spooled(super::Work::empty()), 99));
+        assert!(!super::compute_above(&spooled(super::Work::empty()), 100));
+        assert!(!super::compute_above(&super::Work::empty(), 99));
+    }
+
     use super::*;
 
     #[test]
