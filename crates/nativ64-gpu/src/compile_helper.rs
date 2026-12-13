@@ -17,8 +17,9 @@
 //!
 //! A child dies with its parent, is preferred by the OOM killer and is killed after
 //! `NATIV64_COMPILE_HELPER_TIMEOUT_S` (default 1800), or when the memory limit of the cgroup is
-//! about to be reached. One killed that way is not compiled in process: the parent would pay the memory or the time that the
-//! child could not.
+//! about to be reached (the child with the largest peak only). One killed for memory while other
+//! children ran is tried once more alone; one killed that way is not compiled in process: the
+//! parent would pay the memory or the time that the child could not.
 
 use crate::shader::resource::SamplerDesc;
 use ash::vk;
@@ -276,25 +277,52 @@ fn peak_rss_kib(pid: libc::pid_t) -> i64 {
 /// kernel's OOM killer acts, which may take the parent too and only comes once swap is full.
 const CGROUP_MARGIN: u64 = 768 << 20;
 
-/// The memory files of the cgroup the game runs in.
+/// The memory files of the cgroup whose limit holds the game.
 struct Cgroup {
     dir: PathBuf,
-    /// `memory.max` plus `memory.swap.max`.
+    /// `memory.max` plus the swap it may use.
     limit: u64,
 }
 
 impl Cgroup {
-    /// `None` outside a cgroup with a memory limit (or with unlimited swap).
+    /// `None` (said once) when no cgroup up to the root has a memory limit.
     fn current() -> Option<Cgroup> {
-        let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-        let path = own.lines().find_map(|l| l.strip_prefix("0::/"))?;
-        let dir = PathBuf::from("/sys/fs/cgroup").join(path);
-        let limit = read_u64(&dir, "memory.max")?;
-        let swap = read_u64(&dir, "memory.swap.max")?;
-        Some(Cgroup {
-            limit: limit.saturating_add(swap),
-            dir,
-        })
+        let found = std::fs::read_to_string("/proc/self/cgroup")
+            .ok()
+            .and_then(|own| {
+                let path = own.lines().find_map(|l| l.strip_prefix("0::/"))?;
+                Cgroup::nearest(std::path::Path::new("/sys/fs/cgroup"), path, host_swap())
+            });
+        if found.is_none() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                eprintln!(
+                    "nativ64-gpu: no cgroup memory limit: helper children are not killed before \
+                     the kernel's OOM killer"
+                );
+            });
+        }
+        found
+    }
+
+    /// The nearest of `root/path` and its ancestors with a numeric `memory.max`. A
+    /// `memory.swap.max` of "max" sets no swap limit: the host's swap is then the bound.
+    fn nearest(root: &std::path::Path, path: &str, host_swap: u64) -> Option<Cgroup> {
+        let mut dir = root.join(path);
+        while dir.starts_with(root) {
+            if let Some(ram) = read_u64(&dir, "memory.max") {
+                let swap =
+                    read_u64(&dir, "memory.swap.max").map_or(host_swap, |s| s.min(host_swap));
+                return Some(Cgroup {
+                    limit: ram.saturating_add(swap),
+                    dir,
+                });
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+        None
     }
 
     /// Whether what cannot be reclaimed (all but the files' page cache) has reached the limit
@@ -309,6 +337,21 @@ impl Cgroup {
         let swap = read_u64(&self.dir, "memory.swap.current").unwrap_or(0);
         over_budget(ram, swap, &stat, self.limit)
     }
+}
+
+/// The host's swap in bytes (`SwapTotal`).
+fn host_swap() -> u64 {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("SwapTotal:"))?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+        })
+        .map_or(0, |kib| kib << 10)
 }
 
 fn read_u64(dir: &std::path::Path, file: &str) -> Option<u64> {
@@ -330,6 +373,49 @@ fn over_budget(ram: u64, swap: u64, stat: &str, limit: u64) -> bool {
     ram.saturating_sub(reclaimable).saturating_add(swap) > limit.saturating_sub(CGROUP_MARGIN)
 }
 
+/// A running child, as the other children's watchdogs see it.
+struct Live {
+    pid: libc::pid_t,
+    peak_kib: i64,
+    /// Killed, its memory not yet returned.
+    doomed: bool,
+    /// Another child ran at some point of its life.
+    company: bool,
+}
+
+/// Every watchdog reads the same cgroup: the registry makes one child answer for it.
+static LIVE: Mutex<Vec<Live>> = Mutex::new(Vec::new());
+
+fn live() -> std::sync::MutexGuard<'static, Vec<Live>> {
+    LIVE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn enlist(all: &mut Vec<Live>, pid: libc::pid_t) {
+    let company = !all.is_empty();
+    all.iter_mut().for_each(|c| c.company = true);
+    all.push(Live {
+        pid,
+        peak_kib: 0,
+        doomed: false,
+        company,
+    });
+}
+
+/// Whether `pid` is the child to kill for a full cgroup: the one with the largest peak, and
+/// none while a killed child is still ending.
+fn pick_victim(all: &mut [Live], pid: libc::pid_t) -> bool {
+    if all.iter().any(|c| c.doomed) {
+        return false;
+    }
+    match all.iter_mut().max_by_key(|c| c.peak_kib) {
+        Some(c) if c.pid == pid => {
+            c.doomed = true;
+            true
+        }
+        _ => false,
+    }
+}
+
 /// What a supervised child left.
 struct Ended {
     out: Vec<u8>,
@@ -339,6 +425,18 @@ struct Ended {
     /// Killed here: at the time limit, or for the cgroup's memory.
     late: bool,
     full: bool,
+    /// Another child ran while it did.
+    company: bool,
+}
+
+impl Ended {
+    /// Killed for memory (here or by the kernel) with other children running: alone it may fit.
+    fn retry_alone(&self) -> bool {
+        self.company
+            && !self.late
+            && libc::WIFSIGNALED(self.status)
+            && libc::WTERMSIG(self.status) == libc::SIGKILL
+    }
 }
 
 /// Sends the request and reads the whole answer, killing the child at `limit` or when the
@@ -350,6 +448,7 @@ fn supervise(
 ) -> Result<Ended, ChildError> {
     let pid = ch.id() as libc::pid_t;
     let (done, timer) = channel::<()>();
+    enlist(&mut live(), pid);
     let watchdog = std::thread::Builder::new()
         .name("n64-helper-watch".into())
         .spawn(move || {
@@ -364,7 +463,16 @@ fn supervise(
             ) {
                 peak = peak.max(peak_rss_kib(pid));
                 late |= start.elapsed() >= limit;
-                full |= cgroup.as_ref().is_some_and(Cgroup::full);
+                let over = cgroup.as_ref().is_some_and(Cgroup::full);
+                let victim = {
+                    let mut all = live();
+                    if let Some(c) = all.iter_mut().find(|c| c.pid == pid) {
+                        c.peak_kib = peak;
+                        c.doomed |= late;
+                    }
+                    over && pick_victim(&mut all, pid)
+                };
+                full |= victim;
                 if late || full {
                     // SAFETY: our child, not reaped before this thread is joined.
                     unsafe { libc::kill(pid, libc::SIGKILL) };
@@ -391,6 +499,13 @@ fn supervise(
         .ok()
         .and_then(|w| w.join().ok())
         .unwrap_or((false, false, 0));
+    // ended: its memory is back, another child may be picked
+    let company = {
+        let mut all = live();
+        let company = all.iter().any(|c| c.pid == pid && c.company);
+        all.retain(|c| c.pid != pid);
+        company
+    };
     let mut status: libc::c_int = 0;
     loop {
         // SAFETY: a plain out-parameter of our own child.
@@ -401,6 +516,7 @@ fn supervise(
                 peak_kib,
                 late,
                 full,
+                company,
             });
         }
         let e = std::io::Error::last_os_error();
@@ -414,39 +530,76 @@ fn supervise(
 /// child's peak RSS measured on nativbox is ~8.7 GB (a 250k-word module's NVVM compile), and
 /// the run's memory cap (10G) counts the children too — three at once OOM-killed the run,
 /// so under that cap only one child fits next to the parent (~3.3 GB anon).
-fn child_slots() -> &'static (std::sync::Mutex<usize>, std::sync::Condvar) {
-    static S: std::sync::OnceLock<(std::sync::Mutex<usize>, std::sync::Condvar)> =
-        std::sync::OnceLock::new();
-    S.get_or_init(|| {
-        let limit = std::env::var("NATIV64_HELPER_CHILDREN")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(1)
-            .max(1);
-        (std::sync::Mutex::new(limit), std::sync::Condvar::new())
-    })
+struct ChildSlots {
+    total: usize,
+    /// Free slots, and the retries waiting for all of them.
+    state: Mutex<(usize, usize)>,
+    wake: std::sync::Condvar,
 }
 
-struct ChildSlot;
-
-impl ChildSlot {
-    fn take() -> ChildSlot {
-        let (lock, wake) = child_slots();
-        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while *g == 0 {
-            g = wake.wait(g).unwrap_or_else(|e| e.into_inner());
+impl ChildSlots {
+    fn new(total: usize) -> ChildSlots {
+        ChildSlots {
+            total,
+            state: Mutex::new((total, 0)),
+            wake: std::sync::Condvar::new(),
         }
-        *g -= 1;
-        ChildSlot
+    }
+
+    fn shared() -> &'static ChildSlots {
+        static S: std::sync::OnceLock<ChildSlots> = std::sync::OnceLock::new();
+        S.get_or_init(|| {
+            let limit = std::env::var("NATIV64_HELPER_CHILDREN")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(1)
+                .max(1);
+            ChildSlots::new(limit)
+        })
+    }
+
+    /// One slot, or with `alone` all of them (and no new child starts while one waits so).
+    fn take(&self, alone: bool) -> ChildSlot<'_> {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let n = if alone { self.total } else { 1 };
+        g.1 += usize::from(alone);
+        while g.0 < n || (!alone && g.1 > 0) {
+            g = self.wake.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        g.1 -= usize::from(alone);
+        g.0 -= n;
+        ChildSlot(self, n)
     }
 }
 
-impl Drop for ChildSlot {
+struct ChildSlot<'a>(&'a ChildSlots, usize);
+
+impl Drop for ChildSlot<'_> {
     fn drop(&mut self) {
-        let (lock, wake) = child_slots();
-        *lock.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-        wake.notify_one();
+        let mut g = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.0 += self.1;
+        self.0.wake.notify_all();
     }
+}
+
+/// Runs a child in a slot; one killed for memory in company is run once more alone.
+fn run_child(
+    slots: &ChildSlots,
+    mut attempt: impl FnMut() -> Result<Ended, ChildError>,
+) -> Result<Ended, ChildError> {
+    let first = {
+        let _slot = slots.take(false);
+        attempt()?
+    };
+    if !first.retry_alone() {
+        return Ok(first);
+    }
+    eprintln!(
+        "nativ64-gpu: helper killed for memory beside other children (peak RSS {} MiB), retrying alone",
+        first.peak_kib >> 10
+    );
+    let _slot = slots.take(true);
+    attempt()
 }
 
 /// Compiles `words` in a child process and returns its pipeline cache blob with the child's
@@ -459,7 +612,6 @@ pub fn compile_blob(
     full: bool,
     samplers: &[SamplerDesc],
 ) -> Result<(Vec<u8>, i64), ChildError> {
-    let _slot = ChildSlot::take();
     let req = encode_request(&Request {
         vendor,
         required,
@@ -473,26 +625,30 @@ pub fn compile_blob(
             eprintln!("nativ64-gpu: NATIV64_DUMP_MODULES: {e}");
         }
     }
-    let mut cmd = command().ok_or_else(|| ChildError::Failed("no helper binary".into()))?;
     let debug = std::env::var_os("NATIV64_COMPILE_HELPER_DEBUG").is_some();
-    let ch = cmd
-        .env(PARENT_ENV, std::process::id().to_string())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(if debug {
-            Stdio::inherit()
-        } else {
-            Stdio::null()
-        })
-        .spawn()
-        .map_err(|e| ChildError::Failed(format!("spawn: {e}")))?;
+    let attempt = || {
+        let mut cmd = command().ok_or_else(|| ChildError::Failed("no helper binary".into()))?;
+        let ch = cmd
+            .env(PARENT_ENV, std::process::id().to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(if debug {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            })
+            .spawn()
+            .map_err(|e| ChildError::Failed(format!("spawn: {e}")))?;
+        supervise(ch, &req, timeout())
+    };
     let Ended {
         out,
         status: st,
         peak_kib,
         late,
         full,
-    } = supervise(ch, &req, timeout())?;
+        ..
+    } = run_child(ChildSlots::shared(), attempt)?;
     if debug {
         eprintln!(
             "nativ64-compile-helper: child status {st}, {} bytes out, peak RSS {} MiB",
@@ -868,5 +1024,79 @@ mod tests {
         // 10 GiB of RAM of which 2 are clean files, 4 of swap: 12 of 16
         assert!(!over_budget(10 * G, 4 * G, &stat, 16 * G));
         assert!(over_budget(10 * G, 8 * G, &stat, 16 * G));
+    }
+
+    #[test]
+    fn only_the_largest_child_answers_for_a_full_cgroup() {
+        let mut all = Vec::new();
+        enlist(&mut all, 1);
+        enlist(&mut all, 2);
+        assert!(all.iter().all(|c| c.company));
+        all[0].peak_kib = 10;
+        all[1].peak_kib = 20;
+        assert!(!pick_victim(&mut all, 1));
+        assert!(pick_victim(&mut all, 2));
+        // until it has ended, nobody else is killed
+        assert!(!pick_victim(&mut all, 1));
+        all.retain(|c| c.pid != 2);
+        assert!(pick_victim(&mut all, 1));
+    }
+
+    fn killed(company: bool, late: bool) -> Ended {
+        Ended {
+            out: Vec::new(),
+            status: libc::SIGKILL,
+            peak_kib: 0,
+            late,
+            full: !late,
+            company,
+        }
+    }
+
+    #[test]
+    fn a_child_killed_in_company_is_run_once_more() {
+        let slots = ChildSlots::new(2);
+        for (company, late, runs) in [(true, false, 2), (false, false, 1), (true, true, 1)] {
+            let mut n = 0;
+            run_child(&slots, || {
+                n += 1;
+                Ok(killed(company, late))
+            })
+            .unwrap();
+            assert_eq!(n, runs, "company {company} late {late}");
+        }
+    }
+
+    #[test]
+    fn a_retry_waits_for_every_slot() {
+        let slots = ChildSlots::new(2);
+        let one = slots.take(false);
+        let (got, alone) = channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _all = slots.take(true);
+                got.send(()).unwrap();
+            });
+            assert!(alone.recv_timeout(Duration::from_millis(100)).is_err());
+            drop(one);
+            alone.recv_timeout(Duration::from_secs(10)).unwrap();
+        });
+    }
+
+    #[test]
+    fn the_limit_is_found_up_the_tree() {
+        let root = std::env::temp_dir().join(format!("nativ64-cgroup-{}", std::process::id()));
+        let leaf = root.join("a/b");
+        std::fs::create_dir_all(&leaf).unwrap();
+        let set = |dir: &std::path::Path, f: &str, v: &str| std::fs::write(dir.join(f), v).unwrap();
+        set(&leaf, "memory.max", "max\n");
+        assert!(Cgroup::nearest(&root, "a/b", 50).is_none());
+        set(&root.join("a"), "memory.max", "1000\n");
+        set(&root.join("a"), "memory.swap.max", "max\n");
+        let c = Cgroup::nearest(&root, "a/b", 50).unwrap();
+        assert_eq!((c.dir, c.limit), (root.join("a"), 1050));
+        set(&root.join("a"), "memory.swap.max", "20\n");
+        assert_eq!(Cgroup::nearest(&root, "a/b", 50).unwrap().limit, 1020);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
