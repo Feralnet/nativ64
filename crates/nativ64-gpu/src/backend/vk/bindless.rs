@@ -191,8 +191,7 @@ pub struct LayoutFactory {
 
 /// Pools of the sets `LayoutFactory` allocated (a descriptor pool must outlive its sets; the
 /// few giant pipelines of a run make a handful of them).
-static FACTORY_POOLS: std::sync::Mutex<Vec<vk::DescriptorPool>> =
-    std::sync::Mutex::new(Vec::new());
+static FACTORY_POOLS: std::sync::Mutex<Vec<vk::DescriptorPool>> = std::sync::Mutex::new(Vec::new());
 
 impl LayoutFactory {
     /// The layout without static samplers.
@@ -285,7 +284,10 @@ impl LayoutFactory {
                     return Err(format!("vkCreatePipelineLayout: {e}"));
                 }
             };
-            FACTORY_POOLS.lock().unwrap_or_else(|e| e.into_inner()).push(pool);
+            FACTORY_POOLS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(pool);
             Ok(Layouts {
                 layout,
                 set1: Some(set),

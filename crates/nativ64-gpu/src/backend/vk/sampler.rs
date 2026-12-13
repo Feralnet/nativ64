@@ -260,7 +260,12 @@ impl Drop for SamplerCache<'_> {
 }
 
 fn make(gpu: &Gpu, s: &Spec) -> Option<vk::Sampler> {
-    make_on(&gpu.device, gpu.caps.mirror_clamp, gpu.caps.max_anisotropy, s)
+    make_on(
+        &gpu.device,
+        gpu.caps.mirror_clamp,
+        gpu.caps.max_anisotropy,
+        s,
+    )
 }
 
 /// `make` without a `Gpu`, for a compile worker that only owns the device.
