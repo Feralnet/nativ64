@@ -382,6 +382,9 @@ fn prefetch_cap() -> usize {
     })
 }
 
+/// Threads of a batch that only translates (every compile deferred).
+const TRANSLATE_THREADS: usize = 4;
+
 /// Words of in-flight budget one prefetch compile takes: a batch's driver compiles then share
 /// the `CompileBudget` with the slow lane's instead of adding their memory on top of it.
 const PREFETCH_WORDS: usize = 16 * 1024; // the whole budget: a prefetch compile never overlaps another compile
@@ -1260,9 +1263,13 @@ impl<'g> Pipelines<'g> {
         let _busy = nativ64::stall::busy();
         let _step = profile::step(profile::Step::Pipeline);
         let t0 = Instant::now();
-        // the trace names the one pipeline being built
+        // the trace names the one pipeline being built. With every compile deferred the batch
+        // only translates, which holds little memory: several threads (a world's first frame
+        // held the GPU thread 144 s translating 325 pipelines on one)
         let workers = if trace::enabled() {
             1
+        } else if async_words == 0 {
+            parallel::workers().min(TRANSLATE_THREADS)
         } else {
             parallel::workers().min(prefetch_cap())
         };
@@ -1288,27 +1295,12 @@ impl<'g> Pipelines<'g> {
             let _permit = (async_words != 0).then(|| CompileBudget::acquire(PREFETCH_WORDS));
             compile(gpu, &layouts, job, &[])
         };
-        if workers == 1 {
-            // one job at a time, settled as it finishes: each job's translated modules are
-            // freed (or sent to the slow lane) right after its pipeline is made, instead of
-            // the whole batch's buffers being held until the last compile ends
-            for job in &jobs {
-                let built = take(job);
-                let k = key(job.pd, job.rect);
-                if self.evicted.remove(&job.pd.serial) {
-                    super::dxrender::stats::add(&super::dxrender::stats::PIPE_REBUILDS, 1);
-                }
-                let o = self.settle(&k, job.pd, job.rect, built);
-                self.map.insert(
-                    k,
-                    Entry {
-                        outcome: o,
-                        last_used: stamp,
-                    },
-                );
-            }
-        } else {
-            let built = parallel::map(&jobs, workers, |job| take(job));
+        // a few jobs at a time, settled as they finish: their translated modules are freed (or
+        // sent to the slow lane) before the next ones, instead of the whole batch's buffers
+        // being held until the last one ends
+        let chunk = if workers == 1 { 1 } else { workers * 4 };
+        for jobs in jobs.chunks(chunk) {
+            let built = parallel::map(jobs, workers, |job| take(job));
             for (job, built) in jobs.iter().zip(built) {
                 let k = key(job.pd, job.rect);
                 if self.evicted.remove(&job.pd.serial) {
