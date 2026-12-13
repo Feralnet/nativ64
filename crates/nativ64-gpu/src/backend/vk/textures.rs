@@ -153,6 +153,9 @@ pub(super) struct TexState {
     by_res: HashMap<usize, Vec<u32>>,
     /// The registry indices whose entry is the placed image.
     by_placed: HashMap<PlacedKey, Vec<u32>>,
+    /// Per address, the resource whose image the GPU took last: what a placed view there
+    /// reads instead of title memory, which GPU writes never reach.
+    written_at: HashMap<u64, usize>,
     /// Submissions that synced, to hash a texture once in each.
     pub(super) submission: u64,
     hole: Option<Hole>,
@@ -261,6 +264,36 @@ impl TexState {
         if let Some(v) = self.by_res.get(&res) {
             self.rewrite.extend(v.iter().copied());
         }
+        for (&address, &writer) in &self.written_at {
+            if writer == res {
+                rewrite_placed_at(&self.by_placed, &mut self.rewrite, address);
+            }
+        }
+    }
+
+    /// The GPU took the image of `res` at `address`.
+    pub(super) fn note_written(&mut self, address: u64, res: usize) {
+        if self.written_at.insert(address, res) != Some(res) {
+            rewrite_placed_at(&self.by_placed, &mut self.rewrite, address);
+        }
+    }
+
+    /// The title wrote `address`: the placed views there read their own images again.
+    fn forget_written_at(&mut self, address: u64) {
+        if self.written_at.remove(&address).is_some() {
+            rewrite_placed_at(&self.by_placed, &mut self.rewrite, address);
+        }
+    }
+
+    /// `res` is released: the placed views it stood for read their own images again.
+    fn forget_written(&mut self, res: usize) {
+        let (by_placed, rewrite) = (&self.by_placed, &mut self.rewrite);
+        self.written_at.retain(|&address, &mut writer| {
+            if writer == res {
+                rewrite_placed_at(by_placed, rewrite, address);
+            }
+            writer != res
+        });
     }
 
     /// Destroys the hole image; the queue is idle.
@@ -1222,6 +1255,37 @@ pub(super) fn placed_desc(words: &[u32; 14]) -> ResourceDesc {
     unsafe { std::ptr::read_unaligned(words.as_ptr().cast::<ResourceDesc>()) }
 }
 
+/// Queues the descriptors of every placed view at `address` to be written again.
+fn rewrite_placed_at(
+    by_placed: &HashMap<PlacedKey, Vec<u32>>,
+    rewrite: &mut HashSet<u32>,
+    address: u64,
+) {
+    for (key, indices) in by_placed {
+        if key.0 == address {
+            rewrite.extend(indices.iter().copied());
+        }
+    }
+}
+
+/// Whether a placed view of `placed` can read the image of `written`: the same shape and
+/// texel size. The view's own flags say nothing about who writes the memory.
+fn same_texels(placed: &ResourceDesc, written: &ResourceDesc) -> bool {
+    let shape = |d: &ResourceDesc| {
+        (
+            d.dimension,
+            d.width,
+            d.height,
+            d.depth_or_array_size,
+            mip_count(d),
+        )
+    };
+    let texel = |d: &ResourceDesc| {
+        crate::texture::format::format_info(d.format).map(|f| (f.element_bytes, f.block))
+    };
+    shape(placed) == shape(written) && texel(placed).is_some() && texel(placed) == texel(written)
+}
+
 impl<'g> VkBackend<'g> {
     /// Ensures the image of `res` exists and holds the host memory's current content when the
     /// host owns it; records no barrier. True when a copy was recorded.
@@ -1296,7 +1360,12 @@ impl<'g> VkBackend<'g> {
         let Some(Some(t)) = self.placed.get_mut(&key) else {
             return false;
         };
-        upload(self.gpu, d, cb, t, &mut self.stats, &mut self.tex)
+        let did = upload(self.gpu, d, cb, t, &mut self.stats, &mut self.tex);
+        // title memory that changed since the first upload is newer than what the GPU wrote
+        if did && t.uploads > 1 {
+            self.tex.forget_written_at(key.0);
+        }
+        did
     }
 
     /// Start of a submission: frees what was made for the resources the title released since
@@ -1312,6 +1381,7 @@ impl<'g> VkBackend<'g> {
         let gone: HashSet<usize> = released.iter().copied().collect();
         let mut dropped = false;
         for &res in &released {
+            self.tex.forget_written(res);
             if let Some(Some(t)) = self.images.remove(&res) {
                 self.draw.forget_image(res);
                 // SAFETY: the GPU is idle between submissions.
@@ -1630,12 +1700,34 @@ impl<'g> VkBackend<'g> {
                 Some(Some(t)) => texture_view(self.gpu, t, desc),
                 _ => None,
             },
-            Entry::Placed { key, desc } => match self.placed.get_mut(&key) {
-                Some(Some(t)) => texture_view(self.gpu, t, desc),
-                _ => None,
-            },
+            Entry::Placed { key, desc } => {
+                if let Some(s) = self.written_view(key, desc) {
+                    return Some(s);
+                }
+                match self.placed.get_mut(&key) {
+                    Some(Some(t)) => texture_view(self.gpu, t, desc),
+                    _ => None,
+                }
+            }
             _ => None,
         }
+    }
+
+    /// The view `desc` of placed view `key` on the image the GPU wrote at its address, when
+    /// both describe the same texels (heaps alias memory between resources; the title also
+    /// writes a texture as integers and reads it in a packed format).
+    fn written_view(&mut self, key: PlacedKey, desc: Option<[u32; 10]>) -> Option<Sampled> {
+        let res = *self.tex.written_at.get(&key.0)?;
+        let placed = placed_desc(&key.1);
+        let mut words = desc?;
+        if words[0] == 0 {
+            words[0] = placed.format;
+        }
+        let t = self.images.get_mut(&res)?.as_mut()?;
+        if !t.gpu_owned || t.address != key.0 || !same_texels(&placed, &t.desc) {
+            return None;
+        }
+        texture_view(self.gpu, t, Some(words))
     }
 
     /// The storage view registry index `i` names, when it is an unordered access view of a
@@ -3090,6 +3182,73 @@ pub(super) mod tests {
         assert!(all_pixels(&b.read_back(target).unwrap(), [0, 255, 0, 255]));
         let placed = b.placed.values().flatten().find(|t| t.address == green);
         assert_eq!(placed.map(|t| t.uploads), Some(1));
+    }
+
+    #[test]
+    fn a_placed_view_reads_what_the_gpu_wrote_at_its_address() {
+        use super::super::rgb9e5::pack;
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let pipe = sampling_pipeline(stage::draw_ps_sampling_a_heap_sampler());
+        let target = texture(16, 8, 28, TARGET);
+        // a shared exponent texture the title loads red, at the address of a R32_UINT one
+        let pd = desc(4, 4, 1, 67, 0, 0);
+        let red = pack([1.0, 0.0, 0.0]).to_le_bytes();
+        let memory = tiled_memory(&pd, |_, _, _, _| red.to_vec());
+        let writer = resource_at(memory, desc(4, 4, 1, 42, 4, 0));
+        // SAFETY: `ResourceDesc` is 56 bytes of integers.
+        let rd: [u32; 14] = unsafe { std::mem::transmute(pd) };
+        let mut vd = [0u32; 16];
+        vd[0] = 67;
+        vd[1] = 4;
+        vd[2] = 0x1688;
+        vd[5] = 1;
+        vd[10] = memory as u32;
+        vd[11] = (memory >> 32) as u32;
+        let t = table();
+        // SAFETY: valid descriptions and a slot in title memory.
+        unsafe {
+            create_placed_shader_resource_view(
+                std::ptr::null_mut(),
+                rd.as_ptr().cast(),
+                vd.as_ptr().cast(),
+                t + 0x20,
+            )
+        };
+        sampler(1, t + 0x40);
+        b.execute(&[textured_draw(pipe, rtv(target), t)]);
+        assert!(all_pixels(&b.read_back(target).unwrap(), [255, 0, 0, 255]));
+        // the GPU writes green through the integer resource: the placed view reads it
+        b.execute(&[vec![Command::ClearUav {
+            float: false,
+            gpu_handle: 0,
+            cpu_handle: 0,
+            resource: writer,
+            values: [pack([0.0, 1.0, 0.0]); 4],
+            rects: vec![],
+        }]]);
+        b.execute(&[textured_draw(pipe, rtv(target), t)]);
+        assert!(all_pixels(&b.read_back(target).unwrap(), [0, 255, 0, 255]));
+        // the title loads blue there afterwards: the newer write wins
+        let blue = pack([0.0, 0.0, 1.0]);
+        let size = Layout::new(&pd).unwrap().size as usize;
+        // SAFETY: the committed title memory made above, of the layout's size.
+        unsafe { std::slice::from_raw_parts_mut(memory as *mut u32, size / 4) }.fill(blue);
+        b.execute(&[textured_draw(pipe, rtv(target), t)]);
+        assert!(all_pixels(&b.read_back(target).unwrap(), [0, 0, 255, 255]));
+        // released: the view reads the title's memory
+        b.execute(&[vec![Command::ClearUav {
+            float: false,
+            gpu_handle: 0,
+            cpu_handle: 0,
+            resource: writer,
+            values: [pack([0.0, 1.0, 0.0]); 4],
+            rects: vec![],
+        }]]);
+        release(writer);
+        b.execute(&[textured_draw(pipe, rtv(target), t)]);
+        assert!(all_pixels(&b.read_back(target).unwrap(), [0, 0, 255, 255]));
     }
 
     #[test]

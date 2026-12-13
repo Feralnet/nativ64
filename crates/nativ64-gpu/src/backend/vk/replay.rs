@@ -936,6 +936,7 @@ impl<'g> VkBackend<'g> {
     pub(super) fn own(&mut self, res: usize) {
         if let Some(Some(t)) = self.images.get_mut(&res) {
             t.gpu_owned = true;
+            self.tex.note_written(t.address, res);
         }
     }
 

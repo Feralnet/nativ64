@@ -126,6 +126,10 @@ separate limits, not total process or device memory measurements.
   (`gpumem.rs`, `cuts`). An access that itself spans two mappings is still not translated. The memory line (every 600 frames) ends
   with `host: anon .. (trim freed ..), shmem .., xmem pages .., xmem file ..`: `xmem file` above
   `xmem pages` means freed pages stayed in the file.
+- Placed views over GPU-written memory: a GPU write stays in its resource's image and never reaches title
+  memory. A placed view therefore reads the image the GPU took last at its address when shape and texel size agree
+  (the title writes a texture as `R32_UINT` and reads it as `R9G9B9E5`), through a view in its own format;
+  no copy. Title memory that changes afterwards wins. Partial overlaps and other shapes are not merged.
 - Lifetime of images (`d3d12/resource.rs`, `backend/vk/textures.rs`, `draw.rs`): releasing a
   resource clears its vtable word (`desc_of` / `info_of` refuse it) and queues its address
   (`take_released`). Each `execute` drains the queue first: the image and its cached views go,
