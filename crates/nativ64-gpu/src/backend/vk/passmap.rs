@@ -528,9 +528,11 @@ impl VkBackend<'_> {
                                     let out = r.kind == 1;
                                     let reg = r.base_register + k;
                                     let c = if out { 'u' } else { 't' };
+                                    let byte = at.wrapping_sub(base);
                                     add(
                                         out,
-                                        format!("table {i} {c}{reg} space {}", r.space),
+                                        // the byte offset is what the shader's loads show
+                                        format!("table {i} {c}{reg} space {} @{byte:#x}", r.space),
                                         self.place_of(&v, out),
                                     );
                                 }
