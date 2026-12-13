@@ -147,7 +147,8 @@ pub struct PipelineData {
     /// `+0x10`: the console's inline command packet, left zero.
     packet: [u32; 8],
     /// `None`: no root signature in the description (the shader's own is used).
-    pub root: Option<RootSignature>,
+    /// Shared with the root signature object: a copy per pipeline held 150 MiB.
+    pub root: Option<Arc<RootSignature>>,
     pub stages: Vec<Stage>,
     /// `Some` for graphics pipelines.
     pub graphics: Option<GraphicsState>,
@@ -193,7 +194,7 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
 ///
 /// # Safety
 /// `ptr` is NULL or a live console object.
-unsafe fn root_of(ptr: u64) -> Option<RootSignature> {
+unsafe fn root_of(ptr: u64) -> Option<Arc<RootSignature>> {
     let obj = ptr as *mut c_void;
     if obj.is_null() {
         return None;
@@ -308,7 +309,7 @@ fn make(data: PipelineData, iid: *const Guid, out: *mut *mut c_void) -> HRESULT 
 }
 
 fn data(
-    root: Option<RootSignature>,
+    root: Option<Arc<RootSignature>>,
     stages: Vec<Stage>,
     graphics: Option<GraphicsState>,
 ) -> PipelineData {
@@ -337,7 +338,7 @@ pub fn snapshot_pipeline(obj: usize) -> Option<PipelineCapture> {
     let d = unsafe { XObject::<PipelineData>::data(obj as *mut c_void) };
     Some(PipelineCapture {
         obj,
-        root: d.root.clone(),
+        root: d.root.as_deref().cloned(),
         stages: d.stages.clone(),
         graphics: d.graphics.clone(),
         serial: d.serial,
@@ -365,7 +366,7 @@ pub unsafe fn restore_pipeline(c: &PipelineCapture) -> *mut c_void {
         bits: 0,
         console_refs: 0,
         packet: [0; 8],
-        root: c.root.clone(),
+        root: c.root.clone().map(Arc::new),
         stages: c.stages.clone(),
         graphics: c.graphics.clone(),
         serial: c.serial,

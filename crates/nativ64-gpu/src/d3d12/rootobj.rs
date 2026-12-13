@@ -5,6 +5,7 @@
 //! DXBC container with an `RTS0` chunk, as our serializer and shader-embedded signatures give.
 
 use std::ffi::c_void;
+use std::sync::Arc;
 
 use crate::capture::objects::RootSignatureCapture;
 use crate::d3d12::device::E_INVALIDARG;
@@ -29,7 +30,8 @@ pub static ROOT_SIGNATURE_IIDS: [Guid; 4] = [
 pub struct RootSignatureData {
     bits: u32,
     console_refs: u32,
-    pub model: RootSignature,
+    /// Shared with the pipelines made from this object.
+    pub model: Arc<RootSignature>,
 }
 
 static TABLE: SlotTable<8> =
@@ -69,7 +71,7 @@ pub unsafe extern "win64" fn create_root_signature(
         || RootSignatureData {
             bits: 0,
             console_refs: 0,
-            model,
+            model: Arc::new(model),
         },
         iid,
         out,
@@ -85,7 +87,7 @@ pub fn snapshot_root_signature(obj: usize) -> Option<RootSignatureCapture> {
     let d = unsafe { XObject::<RootSignatureData>::data(obj as *mut c_void) };
     Some(RootSignatureCapture {
         obj,
-        model: d.model.clone(),
+        model: (*d.model).clone(),
     })
 }
 
@@ -108,7 +110,7 @@ pub unsafe fn restore_root_signature(c: &RootSignatureCapture) -> *mut c_void {
         RootSignatureData {
             bits: 0,
             console_refs: 0,
-            model: c.model.clone(),
+            model: Arc::new(c.model.clone()),
         },
     )
 }
