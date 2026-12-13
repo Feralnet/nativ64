@@ -273,7 +273,7 @@ impl Worker {
                                 g = queue.wake.wait(g).unwrap_or_else(|e| e.into_inner());
                             }
                         };
-                        let loaded = job.work.unspool();
+                        // the permit first: a job waiting for it holds no words in memory
                         let permit = if helper_bound(&job.work) {
                             Slot::Helper(HelperBudget::acquire(job.work.size()))
                         } else {
@@ -284,6 +284,7 @@ impl Worker {
                         if halt.load(Ordering::Acquire) {
                             return;
                         }
+                        let loaded = job.work.unspool();
                         // test-only: hold the compile until the test releases the gate
                         #[cfg(test)]
                         {
