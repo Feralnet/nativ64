@@ -1015,7 +1015,13 @@ pub(super) fn pc_func32(offset: &[&str], loads: &[&str], count: usize) -> Func {
     for k in 0..count {
         c.extend((0x80000000 | k as u32).to_le_bytes());
     }
-    build(&c, 0, true, &EntryRegs::new().with_sgprs(0..16).with_vgprs(0..8)).unwrap()
+    build(
+        &c,
+        0,
+        true,
+        &EntryRegs::new().with_sgprs(0..16).with_vgprs(0..8),
+    )
+    .unwrap()
 }
 
 #[test]
