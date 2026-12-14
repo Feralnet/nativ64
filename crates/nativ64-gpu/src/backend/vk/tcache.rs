@@ -29,9 +29,10 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The most the directory holds (disk only: nothing is held in memory). One run of a title into
-/// its 3D scene writes ~280 MiB; the room for a few translator versions keeps a version's entries
-/// when runs of other versions come between two of its runs.
-const MAX_BYTES: u64 = 2 << 30;
+/// its 3D scene writes up to ~1.8 GiB (~750 KiB an entry); a cap whose trim floor (half of it)
+/// is below that deletes entries the next run needs, and it translates them again, for minutes.
+/// The floor holds two such sets, so runs of another translator version do not evict them.
+const MAX_BYTES: u64 = 8 << 30;
 /// The bytes of entries waiting for the writer; a full queue drops the entry (translated again
 /// next run).
 const QUEUE_BYTES: u64 = 32 << 20;
@@ -777,6 +778,24 @@ mod tests {
         }
         // under 3/4 of the cap nothing goes
         assert_eq!(trim(&dir, one * 3, one), one * 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_title_runs_translations_survive_the_next_open() {
+        let dir = scratch("title-set");
+        // 1.75 GiB in sparse files: what one run of a title wrote, no disk used
+        let (entries, len) = (56u8, 32u64 << 20);
+        for i in 0..entries {
+            let key = stage_key(&[i], 64, Host::default());
+            std::fs::File::create(path_of(&dir, &key))
+                .unwrap()
+                .set_len(len)
+                .unwrap();
+        }
+        let _c = start(dir.clone(), MAX_BYTES);
+        let left = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(left, usize::from(entries));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
