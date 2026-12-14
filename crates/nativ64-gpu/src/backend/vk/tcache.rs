@@ -1124,6 +1124,45 @@ mod tests {
     }
 
     #[test]
+    fn a_read_overtaken_by_its_lookup_holds_nothing() {
+        let dir = scratch("ahead-race");
+        let a = Ahead::new(used_in_order(&dir), 20, 20);
+        let i = a.take(&mut a.cursor()).unwrap();
+        // looked up while being read: the lookup reads the file itself
+        assert_eq!(a.used(&a.files[i].clone()), None);
+        a.load(i);
+        let c = a.cursor();
+        assert_eq!((c.held.len(), &c.slots[i]), (0, &Slot::Used));
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_read_ahead_holds_no_more_than_its_window() {
+        let dir = scratch("ahead-bound");
+        let a = Ahead::new(used_in_order(&dir), 30, 10);
+        let bytes = || -> usize {
+            let c = a.cursor();
+            c.slots
+                .iter()
+                .map(|s| match s {
+                    Slot::Held(b) => b.len(),
+                    _ => 0,
+                })
+                .sum()
+        };
+        assert_eq!(drain(&a), "abc");
+        assert_eq!(bytes(), 30);
+        // jumps both ways: what leaves the window is freed
+        for n in ["d", "a", "e", "b"] {
+            a.used(&dir.join(n));
+            drain(&a);
+            assert!(bytes() <= 40, "{} bytes after {n}", bytes());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_writer_queue_is_bounded_in_bytes() {
         let dir = scratch("queue");
         let c = start(dir.clone(), 1 << 20);
