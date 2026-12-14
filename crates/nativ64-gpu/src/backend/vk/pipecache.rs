@@ -2,7 +2,8 @@
 //! opens, passed to every pipeline creation, and written back by its own thread.
 //!
 //! A save happens off the render thread, once no new pipeline appeared for `SAVE_QUIET` (a
-//! compile burst is never interrupted: drivers lock the cache while they serialise it), and
+//! compile burst is never interrupted: drivers lock the cache while they serialise it) and,
+//! for a large file, `SPACING_BYTES` apart from the previous one, and
 //! again when the process leaves through `exit` or the cache is dropped. A run ended by `_exit`
 //! or a crash loses what was built since the last save. The driver's data is opaque, so no entry
 //! can be evicted: a cache grown past `MAX_BYTES` is not written and the previous file (under the
@@ -33,6 +34,10 @@ const SAVE_QUIET: Duration = Duration::from_secs(5);
 /// held once and freed at once, under the < 10 GB RAM budget at 1080p). A bigger cache is not
 /// written, the previous file stays.
 const MAX_BYTES: u64 = 2 << 30;
+/// A save rewrites the whole file while the driver holds the cache's lock, so creations wait for
+/// it: saves are spaced by one second per this many bytes of the file (a 1 GiB cache: about four
+/// minutes), a small cache by `SAVE_QUIET` alone. The save at exit is not spaced.
+const SPACING_BYTES: u64 = 4 << 20;
 /// How often the saver looks.
 const POLL: Duration = Duration::from_secs(1);
 
@@ -99,9 +104,12 @@ fn accepted(data: &[u8], props: &vk::PhysicalDeviceProperties) -> bool {
         && data.get(16..32) == Some(&props.pipeline_cache_uuid[..])
 }
 
-/// Whether the saver should write now: pipelines wait and none was created for `SAVE_QUIET`.
-fn quiet_enough(new: usize, since_last_new: Duration) -> bool {
-    new > 0 && since_last_new >= SAVE_QUIET
+/// Whether the saver should write now: pipelines wait, none was created for `SAVE_QUIET`, and
+/// the last save (or the load) of a file of `size` bytes is far enough behind.
+fn quiet_enough(new: usize, since_last_new: Duration, since_save: Duration, size: u64) -> bool {
+    new > 0
+        && since_last_new >= SAVE_QUIET
+        && since_save >= Duration::from_secs(size / SPACING_BYTES)
 }
 
 /// A read-only mapping of a file: the driver reads the cache straight from the page cache,
@@ -282,6 +290,9 @@ struct Shared {
     epoch: Instant,
     /// When the last pipeline was created, in ms since `epoch`.
     last_new_ms: AtomicU64,
+    /// Size of the file as loaded or last written, and when (ms since `epoch`).
+    saved_size: AtomicU64,
+    saved_ms: AtomicU64,
     /// The process is leaving: the saver must not call into the driver any more.
     leaving: AtomicBool,
     stop: Mutex<bool>,
@@ -334,11 +345,16 @@ impl Shared {
         };
         match result {
             Ok(None) => {}
-            Ok(Some(size)) => eprintln!(
-                "nativ64-gpu: pipeline cache saved: {} KiB, {new} new pipelines, {} ms",
-                size >> 10,
-                t0.elapsed().as_millis()
-            ),
+            Ok(Some(size)) => {
+                self.saved_size.store(size as u64, Ordering::Relaxed);
+                self.saved_ms
+                    .store(self.epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+                eprintln!(
+                    "nativ64-gpu: pipeline cache saved: {} KiB, {new} new pipelines, {} ms",
+                    size >> 10,
+                    t0.elapsed().as_millis()
+                )
+            }
             Err(e) => log_once(format!(
                 "the pipeline cache {} is not saved: {e}",
                 self.file.display()
@@ -346,9 +362,10 @@ impl Shared {
         }
     }
 
-    fn since_last_new(&self) -> Duration {
+    /// The time since the clock `epoch` read `ms`.
+    fn since(&self, ms: &AtomicU64) -> Duration {
         let now = self.epoch.elapsed().as_millis() as u64;
-        Duration::from_millis(now.saturating_sub(self.last_new_ms.load(Ordering::Relaxed)))
+        Duration::from_millis(now.saturating_sub(ms.load(Ordering::Relaxed)))
     }
 
     fn run(&self) {
@@ -360,7 +377,13 @@ impl Shared {
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
             let new = self.new.load(Ordering::Relaxed);
-            if !*stop && quiet_enough(new, self.since_last_new()) {
+            let due = quiet_enough(
+                new,
+                self.since(&self.last_new_ms),
+                self.since(&self.saved_ms),
+                self.saved_size.load(Ordering::Relaxed),
+            );
+            if !*stop && due {
                 drop(stop);
                 self.save();
                 stop = lock(&self.stop);
@@ -449,6 +472,8 @@ impl PipelineCache {
             new: AtomicUsize::new(0),
             epoch: Instant::now(),
             last_new_ms: AtomicU64::new(0),
+            saved_size: AtomicU64::new(loaded as u64),
+            saved_ms: AtomicU64::new(0),
             leaving: AtomicBool::new(false),
             stop: Mutex::new(false),
             wake: Condvar::new(),
@@ -556,9 +581,19 @@ mod tests {
 
     #[test]
     fn a_save_waits_for_a_quiet_period() {
-        assert!(!quiet_enough(0, Duration::from_secs(60)));
-        assert!(!quiet_enough(100, SAVE_QUIET - Duration::from_millis(1)));
-        assert!(quiet_enough(1, SAVE_QUIET));
+        let hour = Duration::from_secs(3600);
+        assert!(!quiet_enough(0, Duration::from_secs(60), hour, 0));
+        assert!(!quiet_enough(
+            100,
+            SAVE_QUIET - Duration::from_millis(1),
+            hour,
+            0
+        ));
+        assert!(quiet_enough(1, SAVE_QUIET, Duration::ZERO, 0));
+        // a 1 GiB file is not rewritten again for a few new pipelines a moment later
+        let gib = 1 << 30;
+        assert!(!quiet_enough(9, SAVE_QUIET, Duration::from_secs(60), gib));
+        assert!(quiet_enough(9, SAVE_QUIET, Duration::from_secs(256), gib));
     }
 
     #[test]
