@@ -2792,3 +2792,7 @@ fa020264014009ff	[w64] v_add_f16_dpp v1, v1, v1 row_mirror row_mask:0xf bank_mas
 07060664	[w64] v_add_f16_e32 v3, s7, v3
 020078d701010102	[w64] v_permlanex16_b32 v2, v1, 0, 0
 0702067e	[w64] v_mov_b32_e32 v3, s7
+020060d7083f0102	v_readlane_b32 s2, v8, 31
+02020c7e	v_mov_b32 v6, s2
+0103107e	[w64] v_mov_b32 v8, v1
+02020c7e	[w64] v_mov_b32 v6, s2

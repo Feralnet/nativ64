@@ -38,6 +38,10 @@ pub enum LaneUse {
     /// a constant lane): the invocation at that console lane takes the scalar, the others
     /// keep the old value. EXEC does not gate it.
     WriteLane { lane: u8 },
+    /// `v_writelane v, s, idx` at a console lane a scalar names: the invocation whose `idx`
+    /// equals this lane's takes the value, the others keep the old value. As `WriteLane`,
+    /// with the target lane read per invocation.
+    WriteLaneDyn,
     /// `v_readlane s, v, lane` on a spill slot.
     SlotRead { vgpr: u16, lane: u8 },
     /// `v_mbcnt` of a numeric word (or a proved all-zero/all-one abstract mask).
@@ -2323,7 +2327,10 @@ fn lane_use(
                     && i.mods == Default::default()
                     && !matches!(src(0), Some(s) if m.is_mask_src(&s)) =>
             {
-                return lane_of(src(1)).map(|lane| LaneUse::WriteLane { lane });
+                if let Some(lane) = lane_of(src(1)) {
+                    return Some(LaneUse::WriteLane { lane });
+                }
+                return matches!(src(1), Some(Src::Val(_))).then_some(LaneUse::WriteLaneDyn);
             }
             _ => return None,
         };

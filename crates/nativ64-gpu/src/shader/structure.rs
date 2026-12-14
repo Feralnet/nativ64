@@ -1133,6 +1133,7 @@ fn wide_blocker(
                                 | LaneUse::LaneIndex { .. }
                                 | LaneUse::SlotWrite { .. }
                                 | LaneUse::WriteLane { .. }
+                                | LaneUse::WriteLaneDyn
                                 | LaneUse::SlotRead { .. }
                         ) || (cross_ok
                             && matches!(

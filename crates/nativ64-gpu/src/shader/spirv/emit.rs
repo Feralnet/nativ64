@@ -1956,6 +1956,38 @@ impl Tr<'_> {
                     let r = self.g.select(is, x, old);
                     wave = Wave::Result(Opd::V(r));
                 }
+                Some(LaneUse::WriteLaneDyn) => {
+                    let Some(me) = self.lane_index(i.instr.wave32)? else {
+                        return bad("a lane write in a vertex or pixel program");
+                    };
+                    let (reg, _) = i.dsts[0];
+                    let Some(&(_, old)) = i.imps.iter().find(|(r, _)| *r == reg) else {
+                        return bad("a lane write without the old value of the register");
+                    };
+                    if self.code_values.has(old) {
+                        return bad("a lane write into a register holding a code address");
+                    }
+                    let Some(n) = dword(&srcs, 1) else {
+                        return bad("a lane write at something that is not a dword");
+                    };
+                    let (x, old) = (self.read(i.srcs[0][0])?, self.read(old)?);
+                    let (x, old) = (self.bits_of(x), self.bits_of(old));
+                    let mask = self.g.k(if i.instr.wave32 { 31 } else { 63 });
+                    let tu = self.g.t_u32();
+                    let want = self.g.op(Op::BitwiseAnd, tu, &[n, mask]);
+                    // the invocation whose dynamic index names this lane gives its value
+                    // (an Or-reduction, as for a dynamic readlane); the lanes no one names
+                    // keep the old value
+                    let (tb, zero, one) = (self.g.t_bool(), self.g.k(0), self.g.k(1));
+                    let is = self.g.op(Op::IEqual, tb, &[want, me]);
+                    let mine = self.g.select(is, x, zero);
+                    let mark = self.g.select(is, one, zero);
+                    let hit = self.g.group_op(WaveOp::Or, Scan::Reduce, mark);
+                    let hit = self.g.icmp(ICmp::Ne, hit, zero);
+                    let r = self.g.group_op(WaveOp::Or, Scan::Reduce, mine);
+                    let r = self.g.select(hit, r, old);
+                    wave = Wave::Result(Opd::V(r));
+                }
                 Some(u @ (LaneUse::ReadLane { .. } | LaneUse::ReadLaneDyn)) => {
                     let Some(x) = dword(&srcs, 0) else {
                         return bad("a readlane of something that is not a dword");
