@@ -1,6 +1,6 @@
 {
   "title": "nativ64 pipeline status",
-  "date": "2026-12-12",
+  "date": "2026-12-14",
   "revision": "57c036c9",
   "stages": [
     {
@@ -53,13 +53,25 @@
       }
     },
     {
+      "title": "GPU backend test suite",
+      "bars": [
+        {
+          "label": "tests passing",
+          "done": 1390,
+          "total": 1390
+        }
+      ],
+      "note": "0 failures"
+    },
+    {
       "title": "Rendering verified against a reference",
       "status": "Not measured yet",
       "note": "spirv-val validity is not proof of correct rendering"
     },
     {
       "title": "On screen",
-      "status": "Reaches the 3D world with player control, 90 min without a crash; 3D image still black (lighting 6/8)"
+      "status": "The 3D world renders in a title: sky, horizon, city lights, props and characters; lighting still wrong (teal surfaces)",
+      "note": "An assert that killed about 1 run in 3 is gone over 3 runs (translation cache keeps a full run, 8 GiB on disk); 60 fps not reached yet"
     }
   ]
 }

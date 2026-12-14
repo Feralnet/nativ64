@@ -83,9 +83,10 @@ documented behaviour and synthetic inputs, not against one program.
 
 Figures and how to regenerate the card: [`docs/status.md`](docs/status.md).
 
-Early, and **not playable yet**. A title boots, reaches its 3D world with player control and
-runs for 90 minutes without a crash; geometry reaches the renderer, but the final 3D image is
-still black (lighting is the current step, 6 of 8). Memory use is also being worked on.
+Early, and **not playable yet**. A title boots and its 3D world now renders — sky, horizon,
+city lights, props and characters — but lighting is still wrong (teal surfaces), and 60 fps is
+not reached yet. An assert that killed about 1 run in 3 is gone over 3 runs since the shader
+translation cache keeps a full run (8 GiB on disk).
 
 - **Boots natively.** A native PE loader (`nativ64-run`, [`docs/loader.md`](docs/loader.md))
   maps the executable and its package DLLs, resolves imports, sets up the TEB/PEB, TLS and
@@ -96,11 +97,11 @@ still black (lighting is the current step, 6 of 8). Memory use is also being wor
   snapshot; [refresh the map](docs/import-map.md#readme-chart) for current coverage.
 - **GPU layer.** `nativ64-gpu` implements the console's Direct3D 12 interface as recorded
   commands replayed on **Vulkan 1.3** (own backend, no vkd3d), with a Wayland swapchain
-  ([`docs/gpu.md`](docs/gpu.md)).
+  ([`docs/gpu.md`](docs/gpu.md)); its test suite is at **1,390 passing, 0 failing**.
 - **Own shader translator.** RDNA2 (GFX10) programs become SPIR-V, including compute, mesh,
-  pixel and vertex stages. At `57c036c9` (subgroup 32), **18,751 of 19,101 programs** translate
-  and pass `spirv-val`: **2,572 of 2,734 compute, 6,591 of 6,685 mesh, 8,430 of 8,520 pixel
-  and 1,158 of 1,162 vertex** ([details](docs/shaders.md#reported-corpus-snapshot)).
+  pixel and vertex stages. At `f258671f` (subgroup 32), **18,755 of 19,101 programs** translate
+  and pass `spirv-val`; by stage at `57c036c9` (18,751): **2,572 of 2,734 compute, 6,591 of
+  6,685 mesh, 8,430 of 8,520 pixel and 1,158 of 1,162 vertex** ([details](docs/shaders.md#reported-corpus-snapshot)).
   Passing `spirv-val` is not proof of correct rendering.
 - **Memory budget.** At **1080p**, the goal is **under 10 GB RAM and 4 GB VRAM**; runs are
   capped at 10 GB of RAM.

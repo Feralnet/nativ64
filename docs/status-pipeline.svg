@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="800" height="858" viewBox="0 0 800 858" role="img" aria-label="nativ64 pipeline status">
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="1008" viewBox="0 0 800 1008" role="img" aria-label="nativ64 pipeline status">
 <title>nativ64 pipeline status</title>
 <style>text{font-family:ui-sans-serif,system-ui,-apple-system,'Segoe UI',Roboto,sans-serif}.bg{fill:#ffffff}.box{fill:#f6f8fa;stroke:#d0d7de}.fg{fill:#1f2328}.mute{fill:#59636e}.track{fill:#d8dee4}.fill{fill:#1a7f37}.arrow{fill:#8c959f}@media (prefers-color-scheme:dark){.bg{fill:#161b22}.box{fill:#0d1117;stroke:#30363d}.fg{fill:#e6edf3}.mute{fill:#9198a1}.track{fill:#30363d}.fill{fill:#3fb950}.arrow{fill:#6e7681}}</style>
-<rect width="800" height="858" rx="12" class="bg"/>
+<rect width="800" height="1008" rx="12" class="bg"/>
 <text x="24" y="40" class="fg" font-size="20" font-weight="700">nativ64 pipeline status</text>
 <rect x="24" y="64" width="752" height="70" rx="8" class="box"/>
 <text x="40" y="90" class="fg" font-size="15" font-weight="700">Game code</text>
@@ -42,13 +42,22 @@
 <rect x="40" y="591" width="720" height="8" rx="4" class="track"/>
 <rect x="40" y="591" width="706.8" height="8" rx="4" class="fill"/>
 <path d="M393.0 610H407.0L400.0 621Z" class="arrow"/>
-<rect x="24" y="628" width="752" height="92" rx="8" class="box"/>
-<text x="40" y="654" class="fg" font-size="15" font-weight="700">Rendering verified against a reference</text>
-<text x="40" y="682" class="fg" font-size="13">Not measured yet</text>
-<text x="40" y="706" class="mute" font-size="12">spirv-val validity is not proof of correct rendering</text>
-<path d="M393.0 726H407.0L400.0 737Z" class="arrow"/>
-<rect x="24" y="744" width="752" height="70" rx="8" class="box"/>
-<text x="40" y="770" class="fg" font-size="15" font-weight="700">On screen</text>
-<text x="40" y="798" class="fg" font-size="13">Reaches the 3D world with player control, 90 min without a crash; 3D image still black (lighting 6/8)</text>
-<text x="24" y="840" class="mute" font-size="11">2026-12-12 · revision 57c036c9 · figures: docs/status.json</text>
+<rect x="24" y="628" width="752" height="104" rx="8" class="box"/>
+<text x="40" y="654" class="fg" font-size="15" font-weight="700">GPU backend test suite</text>
+<text x="40" y="690" class="fg" font-size="13">tests passing</text>
+<text x="760" y="690" class="mute" font-size="12" text-anchor="end">1,390 / 1,390   <tspan class="fg" font-weight="700">100.0%</tspan></text>
+<rect x="40" y="697" width="720" height="8" rx="4" class="track"/>
+<rect x="40" y="697" width="720.0" height="8" rx="4" class="fill"/>
+<text x="40" y="718" class="mute" font-size="12">0 failures</text>
+<path d="M393.0 738H407.0L400.0 749Z" class="arrow"/>
+<rect x="24" y="756" width="752" height="92" rx="8" class="box"/>
+<text x="40" y="782" class="fg" font-size="15" font-weight="700">Rendering verified against a reference</text>
+<text x="40" y="810" class="fg" font-size="13">Not measured yet</text>
+<text x="40" y="834" class="mute" font-size="12">spirv-val validity is not proof of correct rendering</text>
+<path d="M393.0 854H407.0L400.0 865Z" class="arrow"/>
+<rect x="24" y="872" width="752" height="92" rx="8" class="box"/>
+<text x="40" y="898" class="fg" font-size="15" font-weight="700">On screen</text>
+<text x="40" y="926" class="fg" font-size="13">The 3D world renders in a title: sky, horizon, city lights, props and characters; lighting still wrong (teal surfaces)</text>
+<text x="40" y="950" class="mute" font-size="12">An assert that killed about 1 run in 3 is gone over 3 runs (translation cache keeps a full run, 8 GiB on disk); 60 fps not reached yet</text>
+<text x="24" y="990" class="mute" font-size="11">2026-12-14 · revision 57c036c9 · figures: docs/status.json</text>
 </svg>
