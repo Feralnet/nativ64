@@ -2246,7 +2246,9 @@ c1258abe	[w64] s_or_saveexec_b64 s[10:11], -1
 020060d7080b0102	[w64] v_readlane_b32 s2, v8, 5
 080061d7000a0002	[w64] v_writelane_b32 v8, s0, s5
 020060d7080b0102	v_readlane_b32 s2, v8, 5
+020060d708030102	v_readlane_b32 s2, v8, 1
 080061d7000a0002	v_writelane_b32 v8, s0, s5
+080061d7010c0002	v_writelane_b32 v8, s1, s6
 07020a7e	v_mov_b32_e32 v5, s7
 081086be	[w64] s_bcnt1_i32_b64 s6, s[8:9]
 6a0488be	[w64] s_mov_b64 s[8:9], vcc

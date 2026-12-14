@@ -16535,6 +16535,125 @@ fn a_dynamic_writelane_reaches_a_lane_its_exec_bit_leaves_out() {
 }
 
 #[test]
+fn a_dynamic_writelane_wave32_gives_every_lane_its_exact_value() {
+    // the index comes from an SGPR and is a permutation of the wave (7^-1 mod 32 = 23):
+    // lane w of a wave receives the value of the unique lane whose index names w
+    let lines = ["v_mov_b32 v8, v1", "v_writelane_b32 v8, s0, s5"];
+    assert_eq!(lane_uses(&lines), [LaneUse::WriteLaneDyn]);
+    let (fun, s) = wave_ok(&lines);
+    module_of(&fun).unwrap();
+    validate(&translate(&fun, &s).unwrap().words);
+    let out = lock(&fun, &s, 64, 32, |l| {
+        vec![
+            (S0, 1000 + l),
+            (Reg::S(5), (l % 32 * 7 + 3) % 32),
+            (V1, 100 + l),
+        ]
+    });
+    for (n, o) in out.iter().enumerate() {
+        let n = n as u32;
+        let w = n % 32;
+        let writer = n - w + (w + 29) * 23 % 32;
+        assert_eq!(get(o, Reg::V(8)), 1000 + writer, "lane {n}");
+    }
+}
+
+#[test]
+fn a_dynamic_writelane_wave64_gives_every_lane_its_exact_value() {
+    // same with a wave64 (7^-1 mod 64 = 55); on host subgroups of 32 the write only
+    // reaches the lanes of the writer's own half
+    let lines = ["[w64] v_mov_b32 v8, v1", "[w64] v_writelane_b32 v8, s0, s5"];
+    assert_eq!(lane_uses(&lines), [LaneUse::WriteLaneDyn]);
+    let (fun, s) = wave_ok(&lines);
+    module_of(&fun).unwrap();
+    validate(&translate(&fun, &s).unwrap().words);
+    for host in [64, 32] {
+        let out = lock(&fun, &s, 64, host, |l| {
+            vec![
+                (S0, 1000 + l),
+                (Reg::S(5), (l * 7 + 3) % 64),
+                (V1, 100 + l),
+            ]
+        });
+        for (n, o) in out.iter().enumerate() {
+            let n = n as u32;
+            let writer = (n + 61) * 55 % 64;
+            let reached = host == 64 || writer / 32 == n / 32;
+            let want = if reached { 1000 + writer } else { 100 + n };
+            assert_eq!(get(o, Reg::V(8)), want, "host {host} lane {n}");
+        }
+    }
+}
+
+#[test]
+fn a_dynamic_writelane_to_an_inactive_lane_writes_that_lanes_exact_value() {
+    // lanes 0..3 of each wave are inactive in the region; the index is a rotation, so
+    // lane 1 is named by lane 0 and gets its value although its EXEC bit is clear there
+    // (EXEC does not gate the write); every lane w gets the value of lane w-1 mod 32
+    let lines = [
+        "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
+        "s_and_saveexec_b32 s3, vcc_lo",
+        "v_mov_b32 v8, v1",
+        "v_writelane_b32 v8, s0, s5",
+        "s_mov_b32 exec_lo, s3",
+        "v_readlane_b32 s2, v8, 1",
+        "v_mov_b32 v6, s2",
+    ];
+    let (fun, s) = wave_ok(&lines);
+    module_of(&fun).unwrap();
+    validate(&translate(&fun, &s).unwrap().words);
+    let out = lock(&fun, &s, 64, 32, |l| {
+        vec![
+            (S0, 1000 + l),
+            (Reg::S(5), (l + 1) % 32),
+            (V0, l % 32),
+            (V1, 100 + l),
+        ]
+    });
+    for (n, o) in out.iter().enumerate() {
+        let n = n as u32;
+        let w = n % 32;
+        let writer = n - w + (w + 31) % 32;
+        assert_eq!(get(o, Reg::V(8)), 1000 + writer, "lane {n}");
+        // lane 1 (EXEC clear) got lane 0's value: 1000 + the wave's base
+        assert_eq!(get(o, Reg::V(6)), 1000 + n - w, "lane {n}");
+    }
+}
+
+#[test]
+fn two_dynamic_writelanes_in_a_row_reach_their_own_lanes() {
+    // the first names lanes 0..15, the second lanes 16..31 of each wave; the second
+    // reads the register the first one wrote
+    let lines = [
+        "v_mov_b32 v8, v1",
+        "v_writelane_b32 v8, s0, s5",
+        "v_writelane_b32 v8, s1, s6",
+    ];
+    assert_eq!(
+        lane_uses(&lines),
+        [LaneUse::WriteLaneDyn, LaneUse::WriteLaneDyn]
+    );
+    let (fun, s) = wave_ok(&lines);
+    module_of(&fun).unwrap();
+    validate(&translate(&fun, &s).unwrap().words);
+    let out = lock(&fun, &s, 64, 32, |l| {
+        vec![
+            (S0, 1000 + l),
+            (S1, 2000 + l),
+            (Reg::S(5), l % 16),
+            (Reg::S(6), 16 + l % 16),
+            (V1, 100 + l),
+        ]
+    });
+    for (n, o) in out.iter().enumerate() {
+        let n = n as u32;
+        let w = n % 32;
+        let want = if w < 16 { 1000 + n } else { 2000 + n - 16 };
+        assert_eq!(get(o, Reg::V(8)), want, "lane {n}");
+    }
+}
+
+#[test]
 fn pc_relative_scalar_loads_take_first_lane_reads_of_a_bounded_vector_address() {
     // a clamped index made into a vector address, read back to scalars for s_load
     let lines = |between: &'static str| {
