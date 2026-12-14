@@ -579,9 +579,7 @@ impl<'a> Tr<'a> {
         Ok(value)
     }
 
-    /// DPP16 row_shr reads lane r-N of each row; choose an active in-range shuffle
-    /// index even at the boundary, then apply BOUND_CTRL to that destination.
-    pub(super) fn row_shift(&mut self, x: u32, old: u32, amount: u8, zero: bool) -> R<u32> {
+    fn row_stage_check(&self) -> R<()> {
         if let Some(stage) = &self.stage {
             let group = match stage.io {
                 StageIo::Compute(c) => c.group.iter().product::<u32>(),
@@ -592,6 +590,13 @@ impl<'a> Tr<'a> {
                 return unsupported("a DPP row shift in a workgroup not divisible by 16");
             }
         }
+        Ok(())
+    }
+
+    /// DPP16 row_shr reads lane r-N of each row; choose an active in-range shuffle
+    /// index even at the boundary, then apply BOUND_CTRL to that destination.
+    pub(super) fn row_shift(&mut self, x: u32, old: u32, amount: u8, zero: bool) -> R<u32> {
+        self.row_stage_check()?;
         let id = self.subgroup_id();
         let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
         let mask = self.g.k(15);
@@ -603,6 +608,37 @@ impl<'a> Tr<'a> {
         let shifted = self.g.shuffle(x, safe);
         let outside = if zero { self.g.k(0) } else { old };
         Ok(self.g.select(inside, shifted, outside))
+    }
+
+    /// DPP16 row_shl reads lane r+N of each row; out of the row the destination keeps
+    /// the old value (0 with BOUND_CTRL).
+    pub(super) fn row_shl(&mut self, x: u32, old: u32, amount: u8, zero: bool) -> R<u32> {
+        self.row_stage_check()?;
+        let id = self.subgroup_id();
+        let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
+        let mask = self.g.k(15);
+        let lane = self.g.op(Op::BitwiseAnd, tu, &[id, mask]);
+        let n = self.g.k(u32::from(amount));
+        let sum = self.g.op(Op::IAdd, tu, &[lane, n]);
+        let inside = self.g.op(Op::ULessThan, tb, &[sum, mask]);
+        let source = self.g.op(Op::IAdd, tu, &[id, n]);
+        let safe = self.g.select(inside, source, id);
+        let shifted = self.g.shuffle(x, safe);
+        let outside = if zero { self.g.k(0) } else { old };
+        Ok(self.g.select(inside, shifted, outside))
+    }
+
+    /// DPP16 row_mirror reads lane 15-(r&15) of the lane's own row of 16.
+    pub(super) fn row_mirror(&mut self, x: u32) -> u32 {
+        let id = self.subgroup_id();
+        let tu = self.g.t_u32();
+        let mask = self.g.k(15);
+        let not_row = self.g.k(!15u32);
+        let lane = self.g.op(Op::BitwiseAnd, tu, &[id, mask]);
+        let flipped = self.g.op(Op::ISub, tu, &[mask, lane]);
+        let row = self.g.op(Op::BitwiseAnd, tu, &[id, not_row]);
+        let source = self.g.op(Op::BitwiseOr, tu, &[row, flipped]);
+        self.g.shuffle(x, source)
     }
 
     pub(super) fn begin_stage(&mut self) -> R<()> {

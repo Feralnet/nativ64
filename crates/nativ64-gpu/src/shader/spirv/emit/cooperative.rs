@@ -287,6 +287,32 @@ impl Tr<'_> {
         Ok(self.g.select(valid, value, otherwise))
     }
 
+    pub(super) fn cooperative_row_shl(&mut self, x: u32, old: u32, amount: u8, zero: bool) -> R<u32> {
+        let index = self.console_index();
+        let (fifteen, mask, shift) = (self.g.k(15), self.g.k(63), self.g.k(u32::from(amount)));
+        let row_lane = self.g.ibin(IBin::And, index, fifteen);
+        let sum = self.g.ibin(IBin::Add, row_lane, shift);
+        let valid = self.g.icmp(ICmp::ULt, sum, fifteen);
+        let lane = self.g.ibin(IBin::And, index, mask);
+        let target = self.g.ibin(IBin::Add, lane, shift);
+        let fallback = self.g.k(0);
+        let safe = self.g.select(valid, target, fallback);
+        let value = self.cooperative_read(x, safe)?;
+        let otherwise = if zero { fallback } else { old };
+        Ok(self.g.select(valid, value, otherwise))
+    }
+
+    pub(super) fn cooperative_row_mirror(&mut self, x: u32) -> R<u32> {
+        let index = self.console_index();
+        let (fifteen, mask) = (self.g.k(15), self.g.k(63));
+        let row_lane = self.g.ibin(IBin::And, index, fifteen);
+        let flipped = self.g.ibin(IBin::Sub, fifteen, row_lane);
+        let not_row = self.g.k(!15u32);
+        let row = self.g.ibin(IBin::And, index, not_row);
+        let target = self.g.ibin(IBin::Or, row, flipped);
+        self.cooperative_read(x, target)
+    }
+
     /// Every invocation executes the same calls, in console-wave order. Calls reinitialize
     /// register arguments; vector outputs of dormant waves are preserved by selected_lane.
     pub(super) fn cooperative_calls(&mut self, code: u32, tv: u32) -> R<()> {

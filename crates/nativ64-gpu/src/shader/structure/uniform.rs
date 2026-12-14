@@ -21,6 +21,10 @@ pub enum LaneUse {
     MaskWord { half: u8 },
     /// A full-mask DPP16 right shift within each row of 16, under whole-wave EXEC.
     RowShift { amount: u8, zero: bool },
+    /// A full-mask DPP16 left shift within each row of 16, under whole-wave EXEC.
+    RowShl { amount: u8, zero: bool },
+    /// A full-mask DPP16 mirror within each row of 16, under whole-wave EXEC.
+    RowMirror,
     /// `v_readfirstlane` / `v_readlane` of a value every lane holds: a copy.
     Copy,
     /// `v_readfirstlane` of a value the lanes may disagree on, in no waterfall: the value of
@@ -2255,17 +2259,30 @@ fn lane_use(
             .collect();
         if n == "v_mov_b32"
             && d.kind == crate::shader::gfx10::DppKind::Dpp16
-            && (0x111..=0x11f).contains(&d.ctrl)
             && d.row_mask == 15
             && d.bank_mask == 15
             && !(d.src0_neg || d.src0_abs || d.src1_neg || d.src1_abs)
             && exec.len() == if f.wave32 { 1 } else { 2 }
             && exec.iter().all(|(_, s)| exec_word_whole(f, *s))
         {
-            return Some(LaneUse::RowShift {
-                amount: (d.ctrl & 15) as u8,
-                zero: d.bound_ctrl,
-            });
+            let row = if (0x100..=0x10f).contains(&d.ctrl) {
+                Some(LaneUse::RowShl {
+                    amount: (d.ctrl & 15) as u8,
+                    zero: d.bound_ctrl,
+                })
+            } else if (0x110..=0x11f).contains(&d.ctrl) {
+                Some(LaneUse::RowShift {
+                    amount: (d.ctrl & 15) as u8,
+                    zero: d.bound_ctrl,
+                })
+            } else if d.ctrl == 0x140 {
+                Some(LaneUse::RowMirror)
+            } else {
+                None
+            };
+            if row.is_some() {
+                return row;
+            }
         }
         return None;
     }
@@ -2784,6 +2801,8 @@ pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<us
                     && matches!(
                         u,
                         LaneUse::RowShift { .. }
+                            | LaneUse::RowShl { .. }
+                            | LaneUse::RowMirror
                             | LaneUse::BallotCount
                             | LaneUse::MaskFirst
                             | LaneUse::MaskWord { .. }

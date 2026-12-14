@@ -683,6 +683,15 @@ fa02047e0111015f	v_mov_b32_dpp v2, v1 row_shr:1 row_mask:0x5 bank_mask:0xf
 fa02047e011101ff	[w64] v_mov_b32_dpp v2, v1 row_shr:1 row_mask:0xf bank_mask:0xf
 fa02047e011f09ff	[w64] v_mov_b32_dpp v2, v1 row_shr:15 row_mask:0xf bank_mask:0xf bound_ctrl:1
 fa02047e0111015f	[w64] v_mov_b32_dpp v2, v1 row_shr:1 row_mask:0x5 bank_mask:0xf
+fa02047e010101ff	v_mov_b32_dpp v2, v1 row_shl:1 row_mask:0xf bank_mask:0xf
+fa02047e010409ff	v_mov_b32_dpp v2, v1 row_shl:4 row_mask:0xf bank_mask:0xf bound_ctrl:1
+fa02047e010f09ff	v_mov_b32_dpp v2, v1 row_shl:15 row_mask:0xf bank_mask:0xf bound_ctrl:1
+fa02047e014001ff	v_mov_b32_dpp v2, v1 row_mirror row_mask:0xf bank_mask:0xf
+fa02027e004101ff	v_mov_b32_dpp v1, v0 row_half_mirror row_mask:0xf bank_mask:0xf
+fa02027e0001015f	v_mov_b32_dpp v1, v0 row_shl:1 row_mask:0x5 bank_mask:0xf
+fa02047e010101ff	[w64] v_mov_b32_dpp v2, v1 row_shl:1 row_mask:0xf bank_mask:0xf
+fa02047e010f09ff	[w64] v_mov_b32_dpp v2, v1 row_shl:15 row_mask:0xf bank_mask:0xf bound_ctrl:1
+fa02047e014001ff	[w64] v_mov_b32_dpp v2, v1 row_mirror row_mask:0xf bank_mask:0xf
 030088bf	s_cbranch_execz 3
 02ff0387ffff0000	s_and_b32 s3, s2, 0xffff
 000001d501050e00	v_cndmask_b32 v0, v1, v2, s3

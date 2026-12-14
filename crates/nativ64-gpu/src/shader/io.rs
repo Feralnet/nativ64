@@ -1049,7 +1049,12 @@ pub fn refuse_wave(
             .masks
             .lanes
             .values()
-            .any(|u| matches!(u, structure::LaneUse::RowShift { .. }))
+            .any(|u| matches!(
+                u,
+                structure::LaneUse::RowShift { .. }
+                    | structure::LaneUse::RowShl { .. }
+                    | structure::LaneUse::RowMirror
+            ))
     {
         return Err(SpirvError::Unsupported(spirv::Unsupported {
             chunk: 7,
