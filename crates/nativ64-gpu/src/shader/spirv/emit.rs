@@ -1842,6 +1842,13 @@ impl Tr<'_> {
                     }
                 }
             }
+            // `v_div_fmas` reads VCC implicitly: its last source is no lane condition
+            if self.s.paired
+                && !i.instr.name().starts_with("v_div_fmas")
+                && crate::shader::structure::takes_lane_mask(i.instr.name())
+            {
+                self.paired_lane_condition(i, &mut srcs);
+            }
             if let Some(LaneUse::ExecMbcnt { half }) = lane_use {
                 let Some(me) = lane else {
                     return bad("a rank in a mask in a vertex or pixel program");
@@ -2642,6 +2649,29 @@ impl Tr<'_> {
             }
         };
         self.g.ibin(op, low, high)
+    }
+
+    /// The lane condition (the last source of `v_cndmask` and of a carry input) of console
+    /// lane `n + 32 * half` is in the mask's word `half`: a mask value holds that lane's bit,
+    /// a number (`s_mov_b32 s0, 0xffff0000`) holds it at bit `n`.
+    fn paired_lane_condition(&mut self, i: &Inst, srcs: &mut [Vec<Opd<Gen>>]) {
+        let (Some(words), Some(src)) = (srcs.last_mut(), i.srcs.last()) else {
+            return;
+        };
+        if words.len() != 2 || src.len() != 2 {
+            return;
+        }
+        words[0] = match words[self.half as usize] {
+            Opd::B(b) => Opd::B(b),
+            Opd::V(word) => {
+                let lane = self.subgroup_id();
+                let bit = self.g.ibin(IBin::Shr, word, lane);
+                let one = self.g.k(1);
+                let bit = self.g.ibin(IBin::And, bit, one);
+                let zero = self.g.k(0);
+                Opd::B(self.g.icmp(ICmp::Ne, bit, zero))
+            }
+        };
     }
 
     /// `v_readlane` on the console wave, whatever EXEC holds. The lane (the low six bits) is a

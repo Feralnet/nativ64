@@ -205,7 +205,7 @@ fn mask_srcs<'a>(inst: &'a Inst, op: MaskOp) -> impl Iterator<Item = Src> + 'a {
 }
 
 /// True for the vector instructions that read a mask per lane in their last source (or VCC).
-fn takes_lane_mask(name: &str) -> bool {
+pub(crate) fn takes_lane_mask(name: &str) -> bool {
     ["v_cndmask", "v_addc", "v_subb", "v_subbrev", "v_div_fmas"]
         .iter()
         .any(|p| name.starts_with(p))
