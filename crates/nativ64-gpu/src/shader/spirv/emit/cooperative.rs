@@ -311,7 +311,7 @@ impl Tr<'_> {
 
     pub(super) fn cooperative_row_mirror(&mut self, x: u32) -> R<u32> {
         let index = self.console_index();
-        let (fifteen, mask) = (self.g.k(15), self.g.k(63));
+        let fifteen = self.g.k(15);
         let row_lane = self.g.ibin(IBin::And, index, fifteen);
         let flipped = self.g.ibin(IBin::Sub, fifteen, row_lane);
         let not_row = self.g.k(!15u32);
