@@ -2807,3 +2807,7 @@ fa020264014009ff	[w64] v_add_f16_dpp v1, v1, v1 row_mirror row_mask:0xf bank_mas
 02020c7e	v_mov_b32 v6, s2
 0103107e	[w64] v_mov_b32 v8, v1
 02020c7e	[w64] v_mov_b32 v6, s2
+
+# Hand-encoded (llvm-mc refuses a VGPR lane select): v_writelane_b32 with src1 = v1, to test its refusal.
+080061d700020202	v_writelane_b32 v8, s0, v1
+080061d700020202	[w64] v_writelane_b32 v8, s0, v1

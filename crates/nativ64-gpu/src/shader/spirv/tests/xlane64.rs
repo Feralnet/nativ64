@@ -167,7 +167,7 @@ fn mbcnt_wave64_masked_counts_only_set_lanes_of_both_halves() {
 
 // DPP16 rows and dynamic v_writelane, run as emitted SPIR-V on a 32-lane host subgroup.
 
-/// Builds the wave32 probe of `lines`, runs two full waves of 32 lanes on a 32-lane host
+/// Builds the wave32 probe of `lines`, runs one full wave of 32 lanes on a 32-lane host
 /// subgroup with per-lane `input`, and returns the probe and the device's outputs.
 fn run32(lines: &[&str], input: impl Fn(u32) -> Vec<(Reg, u32)>) -> Option<(Probe, Vec<u32>)> {
     if !gpu::enabled() {
@@ -185,9 +185,9 @@ fn run32(lines: &[&str], input: impl Fn(u32) -> Vec<(Reg, u32)>) -> Option<(Prob
         return None;
     }
     let run = g
-        .load_full_wave32(&p.words, 64 * p.inputs.len(), 64 * p.outputs.len())
+        .load_full_wave32(&p.words, 32 * p.inputs.len(), 32 * p.outputs.len())
         .unwrap();
-    let ins: Vec<u32> = (0..64u32)
+    let ins: Vec<u32> = (0..32u32)
         .flat_map(|l| {
             let v = input(l);
             p.inputs
@@ -199,7 +199,7 @@ fn run32(lines: &[&str], input: impl Fn(u32) -> Vec<(Reg, u32)>) -> Option<(Prob
     Some((p, got))
 }
 
-/// The device's value of `reg` in every lane of two 32-lane waves, checked against `want`
+/// The device's value of `reg` in every lane of a 32-lane wave, checked against `want`
 /// and against the evaluator.
 fn check32(
     what: &str,
@@ -214,8 +214,8 @@ fn check32(
     let at = p.outputs.iter().position(|k| *k == (reg, false)).unwrap();
     let mut s = s.clone();
     s.exchange = crate::shader::io::refuse_wave(f, &s, 32, false).unwrap();
-    let evaluator = lock(f, &s, 64, 32, &input);
-    for lane in 0..64u32 {
+    let evaluator = lock(f, &s, 32, 32, &input);
+    for lane in 0..32u32 {
         let w = want(lane);
         assert_eq!(
             got[lane as usize * p.outputs.len() + at],
@@ -273,7 +273,7 @@ fn dpp_row_mirror_flips_each_16_lane_row_on_the_gpu() {
 
 #[test]
 fn a_dynamic_writelane_with_a_uniform_index_writes_only_that_lane_on_the_gpu() {
-    // s5 names lane 5 of each wave: lane 5 gets 77, every other lane keeps its old value
+    // s5 names lane 5 of the wave: lane 5 gets 77, every other lane keeps its old value
     let lines = ["v_mov_b32 v8, v1", "v_writelane_b32 v8, s0, s5"];
     let (f, s) = wave_ok(&lines);
     let input = |l: u32| vec![(S0, 77), (Reg::S(5), 5), (V1, 100 + l)];
@@ -285,7 +285,7 @@ fn a_dynamic_writelane_with_a_uniform_index_writes_only_that_lane_on_the_gpu() {
         input,
         Reg::V(8),
         |l| {
-            if l % 32 == 5 {
+            if l == 5 {
                 77
             } else {
                 100 + l

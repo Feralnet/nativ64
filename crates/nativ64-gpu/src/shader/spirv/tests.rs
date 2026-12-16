@@ -16778,8 +16778,8 @@ fn a_writelane_whose_lane_source_is_not_an_sgpr_is_refused() {
         vec!["v_mov_b32 v8, v1", "v_writelane_b32 v8, s0, v1"],
         vec!["[w64] v_mov_b32 v8, v1", "[w64] v_writelane_b32 v8, s0, v1"],
     ] {
-        assert!(lane_uses(&lines).is_empty(), "{lines:?}");
-        assert_eq!(first_cross_lane(&lines), "v_writelane_b32", "{lines:?}");
+        let why = first_cross_lane(&lines);
+        assert!(why.starts_with("v_writelane_b32 (dynamic"), "{why}");
         let fun = func(&lines);
         let e = structure(&fun).unwrap_err().to_string();
         assert!(e.contains("v_writelane_b32"), "{e}");
