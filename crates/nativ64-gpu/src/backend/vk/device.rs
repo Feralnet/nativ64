@@ -365,8 +365,30 @@ impl Gpu {
             resource_min_lod: self.caps.resource_min_lod,
             compute_derivatives: self.caps.compute_derivatives,
             mesh_alloc_counts: self.mesh_alloc_counts,
+            paired_waves: self.paired_waves(),
+            full_waves_64: self
+                .subgroups
+                .can_require(vk::ShaderStageFlags::COMPUTE, 64),
             ..Default::default()
         }
+    }
+
+    /// `NATIV64_PAIRWAVE=1` on a device that can run the paired form (`Subgroups::can_pair`):
+    /// it is never emitted otherwise.
+    fn paired_waves(&self) -> bool {
+        if !crate::shader::spirv::emit::paired_waves_env() {
+            return false;
+        }
+        let able = self.subgroups.can_pair();
+        if !able {
+            static TOLD: std::sync::Once = std::sync::Once::new();
+            TOLD.call_once(|| {
+                eprintln!(
+                    "nativ64-gpu: NATIV64_PAIRWAVE ignored: it needs compute subgroups of 32 by default that can be required full"
+                );
+            });
+        }
+        able
     }
 
     /// Keeps the pipelines built on this device in the run's cache file

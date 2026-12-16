@@ -1406,6 +1406,20 @@ pub fn prepare_stage_wave(
     Ok(())
 }
 
+/// Whether the pipeline's retry on subgroups of 64 takes a program that 32-lane ones refuse
+/// for its rank in a mask: it must keep that path rather than come out paired.
+fn native_wave64_takes(
+    func: &ir::Func,
+    st: &structure::Structured,
+    subgroup_size: u32,
+    rec: &Record,
+) -> bool {
+    let on = |size| prepare_stage_wave(func, &mut st.clone(), size, rec, false);
+    subgroup_size == 32
+        && matches!(on(32), Err(e) if e.to_string().contains("a wave64 program with a rank in a mask"))
+        && on(64).is_ok()
+}
+
 /// Puts a wave64 compute program in the paired form (`structure::pair_waves`) on a host of
 /// 32-lane subgroups, or says why not (the offset of the instruction, 0 for the launch).
 /// First slice: no cross-lane use but the votes of lane branches.
@@ -1523,8 +1537,9 @@ fn translate_stage_blend_on(
     let regs = EntryRegs::from_stage(rec);
     let func = ir::build(&code, gfx10::ENTRY, rec.wave32(), &regs).map_err(StageError::Ir)?;
     let mut st = structure::structure(&func).map_err(StageError::Structure)?;
-    prepare_stage_wave(&func, &mut st, subgroup_size, rec, host.paired_waves)
-        .map_err(StageError::Spirv)?;
+    let paired = host.paired_waves
+        && !(host.full_waves_64 && native_wave64_takes(&func, &st, subgroup_size, rec));
+    prepare_stage_wave(&func, &mut st, subgroup_size, rec, paired).map_err(StageError::Spirv)?;
     spirv::translate_io(&func, &st, &io, host).map_err(StageError::Spirv)
 }
 

@@ -913,6 +913,9 @@ pub struct Host {
     /// the paired form (`structure::pair_waves`): `NATIV64_PAIRWAVE=1` on a device that
     /// can require full subgroups of 32. Off by default.
     pub paired_waves: bool,
+    /// The device can require compute subgroups of 64. A wave64 program with a rank in a
+    /// mask is then retranslated as native 64 by the pipeline, so it is not paired.
+    pub full_waves_64: bool,
 }
 
 impl Default for Host {
@@ -930,6 +933,7 @@ impl Default for Host {
             inline_guarded_loads: INLINE_GUARDED_LOADS,
             outline_below_words: OUTLINE_BELOW_WORDS,
             paired_waves: false,
+            full_waves_64: false,
         }
     }
 }

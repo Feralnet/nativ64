@@ -110,6 +110,14 @@ impl Subgroups {
             && size.is_power_of_two()
     }
 
+    /// Whether the paired form of wave64 compute can run: programs are translated for the
+    /// default size, which must be 32, and its pipelines require full subgroups of 32.
+    pub(crate) fn can_pair(&self) -> bool {
+        self.size == 32
+            && self.full_size(32).is_ok()
+            && self.can_require(vk::ShaderStageFlags::COMPUTE, 32)
+    }
+
     /// Full subgroups of `width` (the console wave) are a shader contract, never an
     /// assumption about the default size. The size to request, 0 for the default.
     pub(crate) fn full_size(&self, width: u32) -> Result<u32, String> {
@@ -278,6 +286,19 @@ mod tests {
         assert!(!s.can_require(c, 128));
         s.sizes = (64, 64);
         assert!(!s.can_require(c, 32));
+    }
+
+    #[test]
+    fn pairing_needs_a_default_size_of_32() {
+        let mut s = all();
+        s.sizes = (32, 64);
+        s.sized_stages = vk::ShaderStageFlags::COMPUTE;
+        assert!(s.can_pair());
+        s.size = 64;
+        assert!(!s.can_pair(), "programs are translated for 64");
+        s.size = 32;
+        s.full_compute = false;
+        assert!(!s.can_pair());
     }
 
     fn inst(op: Op, operands: &[u32]) -> Vec<u32> {
