@@ -545,30 +545,22 @@ fn interp_wave(
                         sts[n].out.insert((reg, false), x);
                     }
                 }
-                // The lane the dynamic index names takes that invocation's value, the
-                // lanes named by nobody keep the old one (EXEC does not gate the write).
-                // The writer may sit in another host subgroup of the same console wave.
+                // As on the console, the index and the value are scalars, uniform over the
+                // wave: the lane the index names takes the value, every other lane keeps the
+                // old one (EXEC does not gate the write).
                 Some(LaneUse::WriteLaneDyn) => {
-                    let xs: Vec<u32> = sts
-                        .iter()
-                        .map(|st| rd(&st.env, i.srcs[0][0]).map(as_u32))
-                        .collect::<Result<_, _>>()?;
-                    let idxs: Vec<u32> = sts
-                        .iter()
-                        .map(|st| rd(&st.env, i.srcs[1][0]).map(as_u32))
-                        .collect::<Result<_, _>>()?;
                     let wave = if f.wave32 { 32 } else { 64 };
                     let (reg, val) = i.dsts[0];
                     let old = i.imps.iter().find(|(r, _)| *r == reg).unwrap().1;
-                    for n in 0..sts.len() {
-                        let mine = sts[n].lane % wave;
-                        let same_wave = sts[n].lane / wave;
-                        let old_x = as_u32(rd(&sts[n].env, old)?);
-                        let x = (0..xs.len())
-                            .find(|&l| sts[l].lane / wave == same_wave && idxs[l] % wave == mine)
-                            .map_or(old_x, |l| xs[l]);
-                        sts[n].env.insert(val, Opd::V(x));
-                        sts[n].out.insert((reg, false), x);
+                    for st in &mut sts {
+                        let idx = as_u32(rd(&st.env, i.srcs[1][0])?);
+                        let x = if st.lane % wave == idx % wave {
+                            as_u32(rd(&st.env, i.srcs[0][0])?)
+                        } else {
+                            as_u32(rd(&st.env, old)?)
+                        };
+                        st.env.insert(val, Opd::V(x));
+                        st.out.insert((reg, false), x);
                     }
                 }
                 Some(LaneUse::MbcntMask { halves }) => {
@@ -16559,8 +16551,8 @@ fn nested_runaway_loops_share_one_trip_limit() {
 
 #[test]
 fn a_dynamic_writelane_writes_the_lane_the_scalar_names() {
-    // v8 is no spill slot (the write is at a dynamic lane): each invocation whose index
-    // names this lane gives its value, the others keep the old one
+    // v8 is no spill slot (the write is at a dynamic lane): the lane the index names takes
+    // the value, the others keep the old one
     let lines = [
         "v_mov_b32 v8, v1",
         "v_writelane_b32 v8, s0, s5",
@@ -16574,21 +16566,26 @@ fn a_dynamic_writelane_writes_the_lane_the_scalar_names() {
     let (fun, s) = wave_ok(&lines);
     module_of(&fun).unwrap();
     validate(&translate(&fun, &s).unwrap().words);
-    // wave32: two console waves of 32 on host subgroups of 32; lanes 24..31 of each
-    // wave are named by nobody and keep their old value
+    // wave32: two console waves of 32, writing lane 5 and lane 9
     for host in [32, 64] {
         let out = lock(&fun, &s, 64, host, |l| {
-            vec![(S0, 77), (Reg::S(5), l % 24), (V1, 100 + l)]
+            let idx = if l < 32 { 5 } else { 9 };
+            vec![(S0, 77), (Reg::S(5), idx), (V1, 100 + l)]
         });
         for (n, o) in out.iter().enumerate() {
             let n = n as u32;
-            let w = n % 32;
+            let idx = if n < 32 { 5 } else { 9 };
             assert_eq!(
                 get(o, Reg::V(8)),
-                if w < 24 { 77 } else { 100 + n },
+                if n % 32 == idx { 77 } else { 100 + n },
                 "host {host} lane {n}"
             );
-            assert_eq!(get(o, Reg::V(6)), 77, "host {host} lane {n}");
+            // lane 5 of the second wave was not written (a wave32 readlane is only
+            // modeled per wave on a host subgroup of 32)
+            if host == 32 || n < 32 {
+                let read = if n < 32 { 77 } else { 137 };
+                assert_eq!(get(o, Reg::V(6)), read, "host {host} lane {n}");
+            }
         }
     }
     let e = narrow(&fun, 16).unwrap();
@@ -16612,16 +16609,16 @@ fn a_dynamic_writelane_wave64_writes_the_lane_the_scalar_names() {
     validate(&translate(&fun, &s).unwrap().words);
     for host in [64, 32] {
         let out = lock(&fun, &s, 64, host, |l| {
-            vec![(S0, 77), (Reg::S(5), l % 24), (V1, 100 + l)]
+            vec![(S0, 77), (Reg::S(5), 7), (V1, 100 + l)]
         });
         for (n, o) in out.iter().enumerate() {
             let n = n as u32;
             assert_eq!(
                 get(o, Reg::V(8)),
-                if n < 24 { 77 } else { 100 + n },
+                if n == 7 { 77 } else { 100 + n },
                 "host {host} lane {n}"
             );
-            // lane 40 of the wave is named by nobody: it kept its old value; on host
+            // lane 40 of the wave is not the written one: it kept its old value; on host
             // subgroups of 32 only the subgroup holding lane 40 reads it
             let want = if host == 64 || n >= 32 { 140 } else { 0 };
             assert_eq!(get(o, Reg::V(6)), want, "host {host} lane {n}");
@@ -16631,83 +16628,7 @@ fn a_dynamic_writelane_wave64_writes_the_lane_the_scalar_names() {
 
 #[test]
 fn a_dynamic_writelane_reaches_a_lane_its_exec_bit_leaves_out() {
-    // EXEC does not gate the write: lane 31 is inactive in the region, only lane 0 names it
-    let lines = [
-        "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
-        "s_and_saveexec_b32 s3, vcc_lo",
-        "v_mov_b32 v8, v1",
-        "v_writelane_b32 v8, s0, s5",
-        "s_mov_b32 exec_lo, s3",
-        "v_readlane_b32 s2, v8, 31",
-        "v_mov_b32 v6, s2",
-    ];
-    let (fun, s) = wave_ok(&lines);
-    module_of(&fun).unwrap();
-    let out = lock(&fun, &s, 64, 32, |l| {
-        vec![
-            (S0, 77),
-            (Reg::S(5), if l % 32 == 0 { 31 } else { l % 32 }),
-            (V0, l % 32),
-            (V1, 100 + l),
-        ]
-    });
-    for (n, o) in out.iter().enumerate() {
-        let n = n as u32;
-        // lane 31 of each wave got the value although its EXEC bit was clear there
-        assert_eq!(get(o, Reg::V(6)), 77, "lane {n}");
-    }
-}
-
-#[test]
-fn a_dynamic_writelane_wave32_gives_every_lane_its_exact_value() {
-    // the index comes from an SGPR and is a permutation of the wave (7^-1 mod 32 = 23):
-    // lane w of a wave receives the value of the unique lane whose index names w
-    let lines = ["v_mov_b32 v8, v1", "v_writelane_b32 v8, s0, s5"];
-    assert_eq!(lane_uses(&lines), [LaneUse::WriteLaneDyn]);
-    let (fun, s) = wave_ok(&lines);
-    module_of(&fun).unwrap();
-    validate(&translate(&fun, &s).unwrap().words);
-    let out = lock(&fun, &s, 64, 32, |l| {
-        vec![
-            (S0, 1000 + l),
-            (Reg::S(5), (l % 32 * 7 + 3) % 32),
-            (V1, 100 + l),
-        ]
-    });
-    for (n, o) in out.iter().enumerate() {
-        let n = n as u32;
-        let w = n % 32;
-        let writer = n - w + (w + 29) * 23 % 32;
-        assert_eq!(get(o, Reg::V(8)), 1000 + writer, "lane {n}");
-    }
-}
-
-#[test]
-fn a_dynamic_writelane_wave64_gives_every_lane_its_exact_value() {
-    // same with a wave64 (7^-1 mod 64 = 55); the write reaches every lane of the wave
-    // on every host subgroup size
-    let lines = ["[w64] v_mov_b32 v8, v1", "[w64] v_writelane_b32 v8, s0, s5"];
-    assert_eq!(lane_uses(&lines), [LaneUse::WriteLaneDyn]);
-    let (fun, s) = wave_ok(&lines);
-    module_of(&fun).unwrap();
-    validate(&translate(&fun, &s).unwrap().words);
-    for host in [64, 32] {
-        let out = lock(&fun, &s, 64, host, |l| {
-            vec![(S0, 1000 + l), (Reg::S(5), (l * 7 + 3) % 64), (V1, 100 + l)]
-        });
-        for (n, o) in out.iter().enumerate() {
-            let n = n as u32;
-            let writer = (n + 61) * 55 % 64;
-            assert_eq!(get(o, Reg::V(8)), 1000 + writer, "host {host} lane {n}");
-        }
-    }
-}
-
-#[test]
-fn a_dynamic_writelane_to_an_inactive_lane_writes_that_lanes_exact_value() {
-    // lanes 0..3 of each wave are inactive in the region; the index is a rotation, so
-    // lane 1 is named by lane 0 and gets its value although its EXEC bit is clear there
-    // (EXEC does not gate the write); every lane w gets the value of lane w-1 mod 32
+    // EXEC does not gate the write: lanes 0..3 are inactive in the region, lane 1 is written
     let lines = [
         "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
         "s_and_saveexec_b32 s3, vcc_lo",
@@ -16722,26 +16643,108 @@ fn a_dynamic_writelane_to_an_inactive_lane_writes_that_lanes_exact_value() {
     validate(&translate(&fun, &s).unwrap().words);
     let out = lock(&fun, &s, 64, 32, |l| {
         vec![
-            (S0, 1000 + l),
-            (Reg::S(5), (l + 1) % 32),
+            (S0, 1000 + l / 32),
+            (Reg::S(5), 1),
             (V0, l % 32),
             (V1, 100 + l),
         ]
     });
     for (n, o) in out.iter().enumerate() {
         let n = n as u32;
-        let w = n % 32;
-        let writer = n - w + (w + 31) % 32;
-        assert_eq!(get(o, Reg::V(8)), 1000 + writer, "lane {n}");
-        // lane 1 (EXEC clear) got lane 0's value: 1000 + the wave's base
-        assert_eq!(get(o, Reg::V(6)), 1000 + n - w, "lane {n}");
+        // lanes 0, 2 and 3 are neither moved into nor written
+        if n % 32 == 1 {
+            assert_eq!(get(o, Reg::V(8)), 1000 + n / 32, "lane {n}");
+        } else if n % 32 > 3 {
+            assert_eq!(get(o, Reg::V(8)), 100 + n, "lane {n}");
+        }
+        assert_eq!(get(o, Reg::V(6)), 1000 + n / 32, "lane {n}");
+    }
+}
+
+#[test]
+fn a_dynamic_writelane_wave32_gives_every_lane_its_exact_value() {
+    // two waves with their own index and value; 34 wraps to lane 2 of the second
+    let lines = ["v_mov_b32 v8, v1", "v_writelane_b32 v8, s0, s5"];
+    assert_eq!(lane_uses(&lines), [LaneUse::WriteLaneDyn]);
+    let (fun, s) = wave_ok(&lines);
+    module_of(&fun).unwrap();
+    validate(&translate(&fun, &s).unwrap().words);
+    let out = lock(&fun, &s, 64, 32, |l| {
+        let idx = if l < 32 { 17 } else { 34 };
+        vec![(S0, 1000 + l / 32), (Reg::S(5), idx), (V1, 100 + l)]
+    });
+    for (n, o) in out.iter().enumerate() {
+        let n = n as u32;
+        let want = match n {
+            17 => 1000,
+            34 => 1001,
+            _ => 100 + n,
+        };
+        assert_eq!(get(o, Reg::V(8)), want, "lane {n}");
+    }
+}
+
+#[test]
+fn a_dynamic_writelane_wave64_gives_every_lane_its_exact_value() {
+    // same with two waves of 64, on every host subgroup size
+    let lines = ["[w64] v_mov_b32 v8, v1", "[w64] v_writelane_b32 v8, s0, s5"];
+    assert_eq!(lane_uses(&lines), [LaneUse::WriteLaneDyn]);
+    let (fun, s) = wave_ok(&lines);
+    module_of(&fun).unwrap();
+    validate(&translate(&fun, &s).unwrap().words);
+    for host in [64, 32] {
+        let out = lock(&fun, &s, 128, host, |l| {
+            let idx = if l < 64 { 40 } else { 7 };
+            vec![(S0, 1000 + l / 64), (Reg::S(5), idx), (V1, 100 + l)]
+        });
+        for (n, o) in out.iter().enumerate() {
+            let n = n as u32;
+            let want = match n {
+                40 => 1000,
+                71 => 1001,
+                _ => 100 + n,
+            };
+            assert_eq!(get(o, Reg::V(8)), want, "host {host} lane {n}");
+        }
+    }
+}
+
+#[test]
+fn a_dynamic_writelane_to_an_inactive_lane_writes_that_lanes_exact_value() {
+    // the written lane (2, then 3) has its EXEC bit clear and keeps the value once EXEC
+    // is restored
+    let lines = [
+        "v_mov_b32 v8, v1",
+        "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
+        "s_and_saveexec_b32 s3, vcc_lo",
+        "v_writelane_b32 v8, s0, s5",
+        "s_mov_b32 exec_lo, s3",
+    ];
+    let (fun, s) = wave_ok(&lines);
+    module_of(&fun).unwrap();
+    validate(&translate(&fun, &s).unwrap().words);
+    let out = lock(&fun, &s, 64, 32, |l| {
+        vec![
+            (S0, 1000 + l / 32),
+            (Reg::S(5), 2 + l / 32),
+            (V0, l % 32),
+            (V1, 100 + l),
+        ]
+    });
+    for (n, o) in out.iter().enumerate() {
+        let n = n as u32;
+        let want = match n {
+            2 => 1000,
+            35 => 1001,
+            _ => 100 + n,
+        };
+        assert_eq!(get(o, Reg::V(8)), want, "lane {n}");
     }
 }
 
 #[test]
 fn two_dynamic_writelanes_in_a_row_reach_their_own_lanes() {
-    // the first names lanes 0..15, the second lanes 16..31 of each wave; the second
-    // reads the register the first one wrote
+    // the second write reads the register the first one wrote
     let lines = [
         "v_mov_b32 v8, v1",
         "v_writelane_b32 v8, s0, s5",
@@ -16755,18 +16758,24 @@ fn two_dynamic_writelanes_in_a_row_reach_their_own_lanes() {
     module_of(&fun).unwrap();
     validate(&translate(&fun, &s).unwrap().words);
     let out = lock(&fun, &s, 64, 32, |l| {
+        let (first, second) = if l < 32 { (3, 20) } else { (9, 31) };
         vec![
-            (S0, 1000 + l),
-            (S1, 2000 + l),
-            (Reg::S(5), l % 16),
-            (Reg::S(6), 16 + l % 16),
+            (S0, 1000 + l / 32),
+            (S1, 2000 + l / 32),
+            (Reg::S(5), first),
+            (Reg::S(6), second),
             (V1, 100 + l),
         ]
     });
     for (n, o) in out.iter().enumerate() {
         let n = n as u32;
-        let w = n % 32;
-        let want = if w < 16 { 1000 + n } else { 2000 + n - 16 };
+        let want = match n {
+            3 => 1000,
+            20 => 2000,
+            41 => 1001,
+            63 => 2001,
+            _ => 100 + n,
+        };
         assert_eq!(get(o, Reg::V(8)), want, "lane {n}");
     }
 }
