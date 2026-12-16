@@ -187,10 +187,19 @@ pub struct LayoutFactory {
     push_stages: vk::ShaderStageFlags,
     mirror_clamp: bool,
     max_anisotropy: Option<f32>,
+    /// What the factories of one `Bindless` made, per list of static samplers: the budget
+    /// defers hundreds of compute modules, and their rebuilds after an eviction, to the
+    /// workers, and one sampler, set layout and pipeline layout each per module would pass
+    /// the device's sampler limit (4000 on NVIDIA).
+    made: FactoryMade,
 }
 
-/// Pools of the sets `LayoutFactory` allocated (a descriptor pool must outlive its sets; the
-/// few giant pipelines of a run make a handful of them).
+/// Layouts a `LayoutFactory` made, shared by the factories of one `Bindless` (kept for the
+/// device's life: a slow compile may still use them).
+type FactoryMade = std::sync::Arc<std::sync::Mutex<HashMap<Vec<SamplerDesc>, Layouts>>>;
+
+/// Pools of the sets `LayoutFactory` allocated (a descriptor pool must outlive its sets;
+/// one per list of static samplers, see `LayoutFactory::made`).
 static FACTORY_POOLS: std::sync::Mutex<Vec<vk::DescriptorPool>> = std::sync::Mutex::new(Vec::new());
 
 impl LayoutFactory {
@@ -199,7 +208,8 @@ impl LayoutFactory {
         self.plain_layout
     }
 
-    /// The one-shot `Bindless::layouts` for `samplers`.
+    /// `Bindless::layouts` for `samplers`, made once per list by the factories of one
+    /// `Bindless`.
     pub fn make(&self, samplers: &[SamplerDesc]) -> std::result::Result<Layouts, String> {
         if samplers.is_empty() {
             return Ok(Layouts {
@@ -210,6 +220,18 @@ impl LayoutFactory {
         if samplers.len() > STATIC_SAMPLERS as usize {
             return Err(format!("{} static samplers", samplers.len()));
         }
+        // held while making: two workers wanting the same list make it once
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&l) = made.get(samplers) {
+            return Ok(l);
+        }
+        let l = self.make_new(samplers)?;
+        made.insert(samplers.to_vec(), l);
+        Ok(l)
+    }
+
+    /// Layouts made with new objects (samplers, set layout, pipeline layout and the set).
+    fn make_new(&self, samplers: &[SamplerDesc]) -> std::result::Result<Layouts, String> {
         let d = &self.device;
         let handles = samplers
             .iter()
@@ -309,6 +331,8 @@ pub struct Bindless<'g> {
     /// Descriptors per binding: registry indices from here on cannot be written.
     pub count: u32,
     statics: HashMap<Vec<SamplerDesc>, StaticSet>,
+    /// What this `Bindless`'s factories made (`LayoutFactory::made`).
+    factory_made: FactoryMade,
 }
 
 impl<'g> Bindless<'g> {
@@ -399,6 +423,7 @@ impl<'g> Bindless<'g> {
                 layout: vk::PipelineLayout::null(),
                 count: n,
                 statics: HashMap::default(),
+                factory_made: FactoryMade::default(),
             };
             let sizes: Vec<_> = kinds
                 .iter()
@@ -449,6 +474,7 @@ impl<'g> Bindless<'g> {
             push_stages: self.gpu.push_stages(),
             mirror_clamp: self.gpu.caps.mirror_clamp,
             max_anisotropy: self.gpu.caps.max_anisotropy,
+            made: self.factory_made.clone(),
         }
     }
 
@@ -1740,5 +1766,30 @@ mod tests {
         let two = bl.layouts(&[a, b], &mut cache).unwrap();
         assert_ne!(two.layout, one.layout);
         assert!(bl.layouts(&[a; 17], &mut cache).is_err());
+    }
+
+    /// The workers' factories make one layout per list of static samplers, shared by every
+    /// factory of a `Bindless`: hundreds of deferred modules must not pass the device's
+    /// sampler limit.
+    #[test]
+    fn factory_layouts_are_made_once_per_list_across_factories() {
+        let Some(g) = gpu_or_skip() else { return };
+        let bl = Bindless::new(&g).unwrap();
+        let a = SamplerDesc::from_words([0x400, 0x00c0_0000, 0x18f0_0000, 0]);
+        let b = SamplerDesc::from_words([0x401, 0x00c0_0000, 0x0, 0]);
+        let (f1, f2) = (bl.factory(), bl.factory());
+        let none = f1.make(&[]).unwrap();
+        assert_eq!((none.layout, none.set1), (bl.layout, None));
+        let one = f1.make(&[a]).unwrap();
+        assert!(one.set1.is_some());
+        let again = f2.make(&[a]).unwrap();
+        assert_eq!((again.layout, again.set1), (one.layout, one.set1));
+        let two = f2.make(&[a, b]).unwrap();
+        assert_ne!(two.layout, one.layout);
+        assert_eq!(bl.factory_made.lock().unwrap().len(), 2);
+        assert!(f1.make(&[a; 17]).is_err());
+        // another `Bindless` has its own
+        let other = Bindless::new(&g).unwrap();
+        assert!(other.factory_made.lock().unwrap().is_empty());
     }
 }
