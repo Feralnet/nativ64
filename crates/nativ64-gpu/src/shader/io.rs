@@ -1211,6 +1211,7 @@ pub fn prepare_stage_wave(
     st: &mut structure::Structured,
     subgroup_size: u32,
     rec: &Record,
+    paired: bool,
 ) -> Result<(), SpirvError> {
     // `s_wqm` is emitted as a lane-wise copy. Even the entry EXEC can gain lanes
     // on the console when the compute launch ends in a partial quad. Check before
@@ -1371,7 +1372,7 @@ pub fn prepare_stage_wave(
         structure::cooperative_mask_refusal(func, st).map(|d| (d.at, d.what))
     };
     if let Some((at, reason)) = refusal {
-        return Err(match original {
+        let mut refused = match original {
             SpirvError::Unsupported(mut u) => {
                 u.op.push_str(&format!(
                     "; cooperative fallback refused: {reason} (at +{at:#x})"
@@ -1379,7 +1380,19 @@ pub fn prepare_stage_wave(
                 SpirvError::Unsupported(u)
             }
             e => e,
-        });
+        };
+        // only where every other path refused: a program translated today keeps its path
+        if paired {
+            match prepare_paired(func, st, subgroup_size, rec) {
+                Ok(()) => return Ok(()),
+                Err((at, why)) => {
+                    if let SpirvError::Unsupported(u) = &mut refused {
+                        u.op.push_str(&format!("; paired form refused: {why} (at +{at:#x})"));
+                    }
+                }
+            }
+        }
+        return Err(refused);
     }
     structure::cooperate_waves(func, st);
     // All console-indexed operations use workgroup memory in this mode.
@@ -1390,6 +1403,71 @@ pub fn prepare_stage_wave(
             .filter(|b| matches!(b.term, ir::Term::Branch { .. }))
             .map(|b| b.at),
     );
+    Ok(())
+}
+
+/// Puts a wave64 compute program in the paired form (`structure::pair_waves`) on a host of
+/// 32-lane subgroups, or says why not (the offset of the instruction, 0 for the launch).
+/// First slice: no cross-lane use but the votes of lane branches.
+pub(crate) fn prepare_paired(
+    func: &ir::Func,
+    st: &mut structure::Structured,
+    subgroup_size: u32,
+    rec: &Record,
+) -> Result<(), (usize, String)> {
+    let at_launch = |why: &str| Err((0, why.to_string()));
+    let StageData::Compute(c) = &rec.data else {
+        return at_launch("only compute programs");
+    };
+    if func.wave32 {
+        return at_launch("only wave64 programs");
+    }
+    if subgroup_size != 32 {
+        return at_launch("it needs host subgroups of 32");
+    }
+    if c.group.iter().product::<u32>() % 64 != 0 {
+        return at_launch("the last console wave of the group is partial");
+    }
+    for i in func.blocks.iter().flat_map(|b| &b.insts) {
+        let name = i.instr.name();
+        let why = if st.masks.lanes.contains_key(&i.instr.at) {
+            "a cross-lane use"
+        } else if name.starts_with("scratch_") {
+            "scratch memory"
+        } else if i.instr.mem.gds || name.starts_with("ds_append") || name.starts_with("ds_consume")
+        {
+            "a lane-ordered or global data share operation"
+        } else if structure::implicit_derivatives(name) {
+            "implicit derivatives"
+        } else {
+            continue;
+        };
+        return Err((i.instr.at, format!("{why}: {name}")));
+    }
+    let mut paired = st.clone();
+    structure::pair_waves(func, &mut paired);
+    // Each subgroup follows its own wave's scalar path: a barrier that waves can skip or
+    // repeat differently is undefined in SPIR-V.
+    let flow = structure::workgroup_flow(func, &paired);
+    for (b, blk) in func.blocks.iter().enumerate() {
+        if let Some(i) = blk.insts.iter().find(|i| i.instr.name() == "s_barrier") {
+            if !flow[b] {
+                return Err((
+                    i.instr.at,
+                    "a barrier outside workgroup-converged flow".into(),
+                ));
+            }
+        }
+    }
+    // the evaluator takes the votes of these over the whole console wave
+    paired.exchange = func
+        .blocks
+        .iter()
+        .filter(|b| matches!(b.term, ir::Term::Branch { .. }))
+        .map(|b| b.at)
+        .collect();
+    paired.vote_width = 0;
+    *st = paired;
     Ok(())
 }
 
@@ -1445,7 +1523,8 @@ fn translate_stage_blend_on(
     let regs = EntryRegs::from_stage(rec);
     let func = ir::build(&code, gfx10::ENTRY, rec.wave32(), &regs).map_err(StageError::Ir)?;
     let mut st = structure::structure(&func).map_err(StageError::Structure)?;
-    prepare_stage_wave(&func, &mut st, subgroup_size, rec).map_err(StageError::Spirv)?;
+    prepare_stage_wave(&func, &mut st, subgroup_size, rec, host.paired_waves)
+        .map_err(StageError::Spirv)?;
     spirv::translate_io(&func, &st, &io, host).map_err(StageError::Spirv)
 }
 

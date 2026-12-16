@@ -106,7 +106,7 @@ impl<'a> Stage<'a> {
         }
     }
 
-    pub(super) fn exec_modes(&self, m: &mut super::Module, main: u32, rank: bool) {
+    pub(super) fn exec_modes(&self, m: &mut super::Module, main: u32, rank: bool, paired: bool) {
         if let StageIo::Mesh(mesh) = self.io {
             super::mesh::exec_modes(mesh, m, main);
         }
@@ -114,8 +114,10 @@ impl<'a> Stage<'a> {
             // A rank stage needs full subgroups, which Vulkan grants only when X divides by
             // the subgroup size. Its thread ids come from the console index, so a flat
             // group of the same invocation count is equivalent.
+            // paired: one host invocation per two console lanes
             let size = if rank {
-                [c.group.iter().product(), 1, 1]
+                let lanes: u32 = c.group.iter().product();
+                [lanes / if paired { 2 } else { 1 }, 1, 1]
             } else {
                 c.group
             };
@@ -693,7 +695,22 @@ impl<'a> Tr<'a> {
                 Reg::V(n) => Opd::V(self.entry_vgpr(n)?),
                 Reg::Null => return bad("a null entry register"),
             };
-            self.write(reg, val, v)?;
+            if self
+                .vars_high
+                .contains_key(&(reg, self.s.masks.is_mask(val)))
+            {
+                // paired: the entry value of console lane `n + 32`
+                self.write(reg, val, v)?;
+                self.half = 1;
+                let high = match reg {
+                    Reg::V(n) => Opd::V(self.entry_vgpr(n)?),
+                    _ => v,
+                };
+                self.write(reg, val, high)?;
+                self.half = 0;
+            } else {
+                self.write(reg, val, v)?;
+            }
         }
         Ok(())
     }
@@ -790,7 +807,7 @@ impl<'a> Tr<'a> {
                 if n >= c.thread_ids {
                     return unsupported(&format!("entry v{n}"));
                 }
-                if self.s.masks.needs_console_wave() {
+                if self.s.masks.needs_console_wave() || self.s.paired {
                     let mut index = self.console_index();
                     for axis in 0..n {
                         let size = self.g.k(c.group[axis as usize]);

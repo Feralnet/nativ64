@@ -73,12 +73,13 @@ impl Tr<'_> {
     }
 
     pub(super) fn console_index(&mut self) -> u32 {
-        if self
-            .s
-            .masks
-            .lanes
-            .values()
-            .any(|u| *u == super::LaneUse::Rank)
+        if self.s.paired
+            || self
+                .s
+                .masks
+                .lanes
+                .values()
+                .any(|u| *u == super::LaneUse::Rank)
         {
             // A permutation of physical workgroup invocations: every logical wave is a
             // full subgroup, with logical thread IDs derived from exactly the same index.
@@ -99,7 +100,12 @@ impl Tr<'_> {
             let wave = self.g.load(tu, var);
             let shift = self.g.k(if self.f.wave32 { 5 } else { 6 });
             let base = self.g.ibin(IBin::Shl, wave, shift);
-            let lane = self.subgroup_id();
+            let mut lane = self.subgroup_id();
+            if self.half == 1 {
+                // paired: console lane `n + 32` of the wave
+                let thirty_two = self.g.k(32);
+                lane = self.g.ibin(IBin::Add, lane, thirty_two);
+            }
             return self.g.ibin(IBin::Add, base, lane);
         }
         let tu = self.g.t_u32();

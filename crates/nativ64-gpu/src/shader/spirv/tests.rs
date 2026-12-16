@@ -10273,7 +10273,7 @@ pub(crate) mod stage {
         let f = func(&lines);
         let mut s = crate::shader::structure::structure_with(&f, true).unwrap();
         let p = ps_blob(0, &lines);
-        let _ = io::prepare_stage_wave(&f, &mut s, 32, p.record().unwrap());
+        let _ = io::prepare_stage_wave(&f, &mut s, 32, p.record().unwrap(), false);
         assert!(s
             .branches
             .iter()
@@ -13494,7 +13494,7 @@ pub(crate) mod stage {
             )
             .unwrap();
             let mut s = structure(&f).unwrap();
-            io::prepare_stage_wave(&f, &mut s, 32, rec).unwrap();
+            io::prepare_stage_wave(&f, &mut s, 32, rec, false).unwrap();
             assert!(s.cooperative);
             assert!(!s.masks.lanes.values().any(|u| *u == LaneUse::Rank));
             validate(&io::translate_stage(&p, &[], None, 32).unwrap().words);

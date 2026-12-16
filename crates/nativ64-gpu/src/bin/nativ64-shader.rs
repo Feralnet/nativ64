@@ -27,6 +27,15 @@ const WHOLE_WAVE: u32 = 64;
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // the paired form of wave64 compute programs (`Host::paired_waves`), off by default
+    let paired = args.iter().any(|a| a == "--paired");
+    args.retain(|a| a != "--paired");
+    if let Some(why) = paired.then(|| paired_refusal(&args)).flatten() {
+        eprintln!("--paired {why}");
+        return ExitCode::from(2);
+    }
+    // the size of a run that names none
+    let size = default_subgroup(paired);
     let disasm = args.first().is_some_and(|a| a == "--disasm");
     let ir = args.first().is_some_and(|a| a == "--ir");
     let structure = args.first().is_some_and(|a| a == "--structure");
@@ -35,31 +44,31 @@ fn main() -> ExitCode {
         return match args.first().map(String::as_str) {
             Some("--stats") => match args.get(1).map(String::as_str) {
                 Some("--subgroup") => match args.get(2).and_then(|n| n.parse().ok()) {
-                    Some(n) => spirv_stats(&args[3..], false, n),
+                    Some(n) => spirv_stats(&args[3..], false, n, paired),
                     None => {
                         eprintln!("--subgroup needs a number of invocations");
                         ExitCode::from(2)
                     }
                 },
-                _ => spirv_stats(&args[1..], false, WHOLE_WAVE),
+                _ => spirv_stats(&args[1..], false, size, paired),
             },
-            Some("--alu-stats") => spirv_stats(&args[1..], true, WHOLE_WAVE),
+            Some("--alu-stats") => spirv_stats(&args[1..], true, WHOLE_WAVE, paired),
             Some("--pair") if args.len() == 5 && args[3] == "-o" => {
                 spirv_pair(&args[1], &args[2], &args[4])
             }
             Some("--subgroup") if args.len() == 5 && args[3] == "-o" => match args[1].parse() {
-                Ok(n) => spirv_write(&args[2], &args[4], n),
+                Ok(n) => spirv_write(&args[2], &args[4], n, paired),
                 Err(_) => {
                     eprintln!("--subgroup needs a number of invocations");
                     ExitCode::from(2)
                 }
             },
             Some(_) if args.len() == 3 && args[1] == "-o" => {
-                spirv_write(&args[0], &args[2], WHOLE_WAVE)
+                spirv_write(&args[0], &args[2], size, paired)
             }
             _ => {
                 eprintln!(
-                    "usage: nativ64-shader --spirv (--stats [--subgroup <n>] | --alu-stats) <blob.dxbc>...\n       \
+                    "usage: nativ64-shader --spirv [--paired] (--stats [--subgroup <n>] | --alu-stats) <blob.dxbc>...\n       \
                      nativ64-shader --spirv [--subgroup <n>] <blob.dxbc> -o <out.spv>\n       \
                      nativ64-shader --spirv --pair <vs.dxbc> <ps.dxbc> -o <out>\n       \
                      (a vertex or pixel blob is written as its stage's entry point; --pair \
@@ -749,7 +758,7 @@ fn hex_lines(file: &str) -> ExitCode {
 }
 
 /// The probe module of a blob's program, written to `out`.
-fn spirv_write(blob: &str, out: &str, subgroup: u32) -> ExitCode {
+fn spirv_write(blob: &str, out: &str, subgroup: u32, paired: bool) -> ExitCode {
     use shader::{ir, spirv, structure};
     let Ok(bytes) = std::fs::read(blob) else {
         eprintln!("{blob}: unreadable");
@@ -767,7 +776,7 @@ fn spirv_write(blob: &str, out: &str, subgroup: u32) -> ExitCode {
         return ExitCode::FAILURE;
     };
     if let Some(io) = shader::io::stage_io(&p, &[], None) {
-        return match shader::io::translate_stage(&p, &[], None, subgroup) {
+        return match shader::io::translate_stage_on(&p, &[], None, subgroup, host(paired)) {
             Ok(t) => write_words(&t.words, out, &io),
             Err(e) => {
                 eprintln!("{blob}: {e}");
@@ -1025,7 +1034,38 @@ fn unpaired_high_read(i: &gfx10::Instr, inputs: &[shader::native::PsInput]) -> b
 /// subgroup than `n` (`io::refuse_wave`) count as refused, and each stage also reports the
 /// structured programs that depend on their wave size. `--spirv --alu-stats`: the programs whose every ALU
 /// instruction translates, and the unsupported ALU ops by number of programs.
-fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32) -> ExitCode {
+fn default_subgroup(paired: bool) -> u32 {
+    if paired {
+        32
+    } else {
+        WHOLE_WAVE
+    }
+}
+
+/// Why `--paired` cannot go with these arguments: it would silently change nothing.
+fn paired_refusal(args: &[String]) -> Option<&'static str> {
+    if args.first().is_none_or(|a| a != "--spirv") {
+        return Some("needs --spirv");
+    }
+    match args.get(1).map(String::as_str) {
+        Some("--alu-stats") => return Some("does not apply to --alu-stats"),
+        Some("--pair") => return Some("is for compute programs, not --pair"),
+        _ => {}
+    }
+    args.windows(2)
+        .any(|w| w[0] == "--subgroup" && w[1] != "32")
+        .then_some("runs on --subgroup 32 only")
+}
+
+/// The default host, with the paired form of wave64 compute when `--paired` asks for it.
+fn host(paired: bool) -> shader::spirv::Host {
+    shader::spirv::Host {
+        paired_waves: paired,
+        ..Default::default()
+    }
+}
+
+fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32, paired: bool) -> ExitCode {
     use shader::spirv::{alu, SpirvError};
     use shader::{ir, spirv, structure};
     use std::collections::{BTreeMap, BTreeSet};
@@ -1161,7 +1201,7 @@ fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32) -> ExitCode {
                 continue;
             };
             e[1] += 1;
-            let wave = shader::io::prepare_stage_wave(&func, &mut st, subgroup, rec);
+            let wave = shader::io::prepare_stage_wave(&func, &mut st, subgroup, rec, paired);
             let refused = wave.is_err();
             if refused {
                 narrow.entry(name.to_string()).or_default()[0] += 1;
@@ -1174,7 +1214,7 @@ fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32) -> ExitCode {
             }
             let built = match &io {
                 Some(io) => shader::io::refuse_entry(rec)
-                    .and_then(|()| spirv::translate_io(&func, &st, io, spirv::Host::default()))
+                    .and_then(|()| spirv::translate_io(&func, &st, io, host(paired)))
                     .map(|t| (t.words, t.memory_addresses, t.clamped)),
                 None => spirv::translate(&func, &st).map(|p| (p.words, false, p.clamped)),
             };
@@ -1437,6 +1477,28 @@ mod linked_stats_tests {
     use super::*;
     use shader::container::{ProgramKind, SigElement, Signature};
     use shader::native::{NativeProgram, PsData, PsInput, Record, StageData};
+
+    #[test]
+    fn paired_implies_subgroups_of_32_and_refuses_what_would_ignore_it() {
+        assert_eq!(default_subgroup(true), 32);
+        assert_eq!(default_subgroup(false), WHOLE_WAVE);
+        let refusal = |line: &str| {
+            let args: Vec<String> = line.split(' ').map(String::from).collect();
+            paired_refusal(&args)
+        };
+        assert_eq!(refusal("--spirv --stats a.dxbc"), None);
+        assert_eq!(refusal("--spirv --stats --subgroup 32 a.dxbc"), None);
+        assert_eq!(refusal("--spirv a.dxbc -o a.spv"), None);
+        for line in [
+            "--spirv --stats --subgroup 64 a.dxbc",
+            "--spirv --subgroup 64 a.dxbc -o a.spv",
+            "--spirv --alu-stats a.dxbc",
+            "--spirv --pair v.dxbc p.dxbc -o a",
+            "--ir a.dxbc",
+        ] {
+            assert!(refusal(line).is_some(), "{line}");
+        }
+    }
 
     #[test]
     fn synthetic_pairs_recover_fp16_pixel_coverage() {

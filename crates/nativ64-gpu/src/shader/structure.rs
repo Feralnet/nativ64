@@ -2644,6 +2644,9 @@ pub struct Structured {
     pub ordered_reductions: HashMap<usize, OrderedReduction>,
     /// Execute one console wave at a time with the entire workgroup cooperating.
     pub cooperative: bool,
+    /// One host invocation runs console lanes `n` and `n + 32` of a wave64 wave, which is
+    /// one full host subgroup of 32 (`pair_waves`).
+    pub paired: bool,
     /// Entry SGPRs the stage sets to the same value in every invocation of the workgroup
     /// (a compute program's user data and thread-group ids); `io::prepare_stage_wave` fills it.
     pub uniform_sgprs: HashSet<u16>,
@@ -2712,6 +2715,7 @@ pub fn structure_with(f: &Func, allow_cross_lane: bool) -> Result<Structured, St
         vote_width: 0,
         ordered_reductions: HashMap::default(),
         cooperative: false,
+        paired: false,
         uniform_sgprs: HashSet::default(),
         thread_ids: Vec::new(),
         group: [0; 3],
@@ -2766,6 +2770,16 @@ pub fn cooperate_waves(f: &Func, s: &mut Structured) {
     }
     s.guards = guards(f, &s.masks, &s.branches);
     s.cooperative = true;
+}
+
+/// The paired form of a wave64 program (`Structured::paired`): each console wave is a host
+/// subgroup following its own scalar path, so every lane branch is taken by the whole wave
+/// (the vector instructions under it keep their per-half EXEC guard), as in
+/// `cooperate_waves`, without a scheduler.
+pub fn pair_waves(f: &Func, s: &mut Structured) {
+    cooperate_waves(f, s);
+    s.cooperative = false;
+    s.paired = true;
 }
 
 /// Whole-mask scalar consumers must retain the console's low/high dword provenance.

@@ -34,7 +34,7 @@ fn cooperative_wave64_keeps_unproved_reductions_and_absent_lanes_refused() {
     let lines = super::super::cooperative::cooperative_sum_section();
     let (f, mut s) = super::wave_ok(&lines);
     let p = cs_blob(&lines, &CsSpec::new(0, [36, 1, 1]));
-    let e = io::prepare_stage_wave(&f, &mut s, 32, p.record().unwrap()).unwrap_err();
+    let e = io::prepare_stage_wave(&f, &mut s, 32, p.record().unwrap(), false).unwrap_err();
     assert!(e.to_string().contains("unlaunched console lanes"), "{e}");
     let p = cs_blob(&lines, &CsSpec::new(0, [64, 1, 1]));
     for use_ in s.masks.lanes.values_mut() {
@@ -42,7 +42,7 @@ fn cooperative_wave64_keeps_unproved_reductions_and_absent_lanes_refused() {
             *op = WaveOp::FAdd;
         }
     }
-    let e = io::prepare_stage_wave(&f, &mut s, 32, p.record().unwrap()).unwrap_err();
+    let e = io::prepare_stage_wave(&f, &mut s, 32, p.record().unwrap(), false).unwrap_err();
     assert!(
         e.to_string()
             .contains("floating point reduction reassociation"),
@@ -81,7 +81,7 @@ fn cooperative_wave64_stage_policy_gates_divergent_communication() {
         )
         .unwrap();
         let mut s = structure(&f).unwrap();
-        io::prepare_stage_wave(&f, &mut s, 32, rec).unwrap();
+        io::prepare_stage_wave(&f, &mut s, 32, rec, false).unwrap();
         assert!(!s.cooperative);
         assert!(!s.exchange.is_empty());
 
@@ -96,7 +96,7 @@ fn cooperative_wave64_stage_policy_gates_divergent_communication() {
         )
         .unwrap();
         let mut s = structure(&f).unwrap();
-        let e = io::prepare_stage_wave(&f, &mut s, 32, rec).unwrap_err();
+        let e = io::prepare_stage_wave(&f, &mut s, 32, rec, false).unwrap_err();
         assert!(
             e.to_string().contains("reorder memory communication"),
             "{e}"
@@ -123,7 +123,7 @@ fn crosslane_cooperative_word_count_reads_disabled_lanes_of_both_halves() {
         let (f, mut s) = wave_ok(&lines);
         assert!(io::refuse_wave(&f, &s, 32, false).is_err());
         let p = cs_blob(&lines, &CsSpec::new(0, [128, 1, 1]));
-        io::prepare_stage_wave(&f, &mut s, 32, p.record().unwrap()).unwrap();
+        io::prepare_stage_wave(&f, &mut s, 32, p.record().unwrap(), false).unwrap();
         assert!(s.cooperative);
         validate(&translate_wave(&f, &s, 128).unwrap().words);
         for first in [0u32, 17, 31, 32, 63, 64] {
@@ -227,7 +227,7 @@ fn ordered_scalar_float_reductions_preserve_original_numeric_results_on_subgroup
             let lines: Vec<_> = lines.iter().map(String::as_str).collect();
             let (f, mut s) = wave_ok(&lines);
             let p = cs_blob(&lines, &CsSpec::new(0, [128, 1, 1]));
-            io::prepare_stage_wave(&f, &mut s, 32, p.record().unwrap()).unwrap();
+            io::prepare_stage_wave(&f, &mut s, 32, p.record().unwrap(), false).unwrap();
             assert_eq!(s.cooperative, cooperative);
             assert!(!s.ordered_reductions.is_empty(), "{name}");
             let probe = translate_wave(&f, &s, 128).unwrap();
@@ -340,7 +340,9 @@ fn ordered_scalar_float_reductions_preserve_original_numeric_results_on_subgroup
             }
             let mut partial = structure(&f).unwrap();
             let p = cs_blob(&lines, &CsSpec::new(0, [48, 1, 1]));
-            assert!(io::prepare_stage_wave(&f, &mut partial, 32, p.record().unwrap()).is_err());
+            assert!(
+                io::prepare_stage_wave(&f, &mut partial, 32, p.record().unwrap(), false).is_err()
+            );
         }
     }
 }
@@ -351,7 +353,7 @@ fn ordered_float_proof_does_not_promote_vector_reduction_results() {
     let lines: Vec<_> = lines.iter().map(String::as_str).collect();
     let (f, mut s) = wave_ok(&lines);
     let p = cs_blob(&lines, &CsSpec::new(0, [128, 1, 1]));
-    let err = io::prepare_stage_wave(&f, &mut s, 32, p.record().unwrap()).unwrap_err();
+    let err = io::prepare_stage_wave(&f, &mut s, 32, p.record().unwrap(), false).unwrap_err();
     assert!(
         err.to_string()
             .contains("floating point reduction reassociation"),
@@ -366,7 +368,7 @@ fn cooperative_wqm_entry_exec_refuses_partial_compute_quads() {
     let p = cs_blob(&lines, &CsSpec::new(0, [3, 1, 1]));
     for host in [32, 64] {
         let (f, mut s) = wave_ok(&lines);
-        let e = io::prepare_stage_wave(&f, &mut s, host, p.record().unwrap())
+        let e = io::prepare_stage_wave(&f, &mut s, host, p.record().unwrap(), false)
             .expect_err("s_wqm adds a fourth console lane to the three launched lanes");
         assert!(e.to_string().contains("whole quads"), "{e}");
         assert!(!s.cooperative);
@@ -417,7 +419,7 @@ fn cooperative_wave64_compaction_rank_runs_on_64_lane_subgroups() {
         .unwrap_err()
         .to_string()
         .contains("mbcnt mask reconstruction"));
-    io::prepare_stage_wave(&f, &mut s, 64, p.record().unwrap()).unwrap();
+    io::prepare_stage_wave(&f, &mut s, 64, p.record().unwrap(), false).unwrap();
     assert!(s.cooperative);
     validate(&translate_wave(&f, &s, 64).unwrap().words);
     validate(&io::translate_stage(&p, &[], None, 64).unwrap().words);
@@ -468,7 +470,7 @@ fn half_wave_sums_round_at_every_console_step() {
     let lines: Vec<_> = lines.iter().map(String::as_str).collect();
     let (f, mut s) = wave_ok(&lines);
     let p = cs_blob(&lines, &CsSpec::new(0, [128, 1, 1]));
-    crate::shader::io::prepare_stage_wave(&f, &mut s, 32, p.record().unwrap()).unwrap();
+    crate::shader::io::prepare_stage_wave(&f, &mut s, 32, p.record().unwrap(), false).unwrap();
     assert!(!s.ordered_reductions.is_empty());
     let probe = translate_wave(&f, &s, 128).unwrap();
     validate(&probe.words);
@@ -501,7 +503,7 @@ fn half_wave_sums_round_at_every_console_step() {
     }
     // on a subgroup as wide as the wave the tree reads the lanes of the subgroup itself
     let mut wide = structure(&f).unwrap();
-    crate::shader::io::prepare_stage_wave(&f, &mut wide, 64, p.record().unwrap()).unwrap();
+    crate::shader::io::prepare_stage_wave(&f, &mut wide, 64, p.record().unwrap(), false).unwrap();
     assert!(wide.exchange.is_empty() && !wide.ordered_reductions.is_empty());
     let native = translate_wave(&f, &wide, 128).unwrap();
     validate(&native.words);

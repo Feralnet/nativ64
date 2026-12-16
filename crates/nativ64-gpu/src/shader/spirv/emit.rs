@@ -803,6 +803,14 @@ struct Tr<'a> {
     g: Gen,
     /// The variable of each register dword and kind (true: a lane mask).
     vars: BTreeMap<(Reg, bool), u32>,
+    /// `Structured::paired`: the per-lane registers (VGPRs and masks) of console lane
+    /// `n + 32`, and which of the two lanes (0 or 1) the code being emitted runs.
+    vars_high: BTreeMap<(Reg, bool), u32>,
+    half: u32,
+    /// The instruction being emitted runs once per half; its SCC from a mask operation is
+    /// the two halves' and the wave's vote, so half 0 keeps its bit here.
+    scc_low: Option<u32>,
+    per_half: bool,
     target_var: u32,
     /// The invocation's loop trip counter, once a loop needs it (see `LOOP_LIMIT`).
     trips: Option<u32>,
@@ -901,6 +909,10 @@ pub struct Host {
     /// them inline, is translated again with the loads past this many calling a function.
     pub inline_guarded_loads: usize,
     pub outline_below_words: usize,
+    /// A wave64 compute program the other paths refuse on 32-lane subgroups may run in
+    /// the paired form (`structure::pair_waves`): `NATIV64_PAIRWAVE=1` on a device that
+    /// can require full subgroups of 32. Off by default.
+    pub paired_waves: bool,
 }
 
 impl Default for Host {
@@ -917,8 +929,15 @@ impl Default for Host {
             integer_dot: true,
             inline_guarded_loads: INLINE_GUARDED_LOADS,
             outline_below_words: OUTLINE_BELOW_WORDS,
+            paired_waves: false,
         }
     }
+}
+
+/// `NATIV64_PAIRWAVE=1` (read once): `Host::paired_waves` for the run.
+pub fn paired_waves_env() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NATIV64_PAIRWAVE").as_deref() == Ok("1"))
 }
 
 /// `NATIV64_MESH_ALLOC_COUNTS=1` (read once): `Host::mesh_alloc_counts` for the run.
@@ -995,7 +1014,10 @@ type Built = (
 
 /// The full-subgroup width a stage using `LaneUse::Rank` needs (its console wave), else 0.
 pub fn rank_width(f: &Func, s: &Structured) -> u32 {
-    if !s.masks.needs_console_wave() {
+    if s.paired {
+        // one host subgroup of 32 per console wave of 64
+        32
+    } else if !s.masks.needs_console_wave() {
         0
     } else if f.wave32 {
         32
@@ -1072,6 +1094,26 @@ fn build_once<'a>(
         g.m.name(v, &format!("{reg}{}", if mask { "_m" } else { "" }));
         vars.insert((reg, mask), v);
         iface.push(v);
+    }
+    let mut vars_high = BTreeMap::new();
+    let mut scc_low = None;
+    if s.paired {
+        for &(reg, mask) in kinds
+            .iter()
+            .filter(|&&(reg, mask)| mask || matches!(reg, Reg::V(_)))
+        {
+            let v = if mask {
+                g.m.global_var(pb, StorageClass::Private, Some(fls))
+            } else {
+                g.m.global_var(pu, StorageClass::Private, Some(zero))
+            };
+            g.m.name(v, &format!("{reg}{}_hi", if mask { "_m" } else { "" }));
+            vars_high.insert((reg, mask), v);
+            iface.push(v);
+        }
+        let v = g.m.global_var(pb, StorageClass::Private, Some(fls));
+        iface.push(v);
+        scc_low = Some(v);
     }
     // the two buffers of the probe: struct { uint data[]; } at set 0, bindings 0 and 1
     let (mut in_buf, mut out_buf) = (0, 0);
@@ -1158,6 +1200,10 @@ fn build_once<'a>(
         s,
         g,
         vars,
+        vars_high,
+        half: 0,
+        scc_low,
+        per_half: false,
         target_var,
         trips: None,
         in_buf,
@@ -1261,7 +1307,7 @@ fn build_once<'a>(
                 iface.push(mode);
             }
             t.g.m.entry_point(model, main, "main", &iface);
-            st.exec_modes(&mut t.g.m, main, rank_width(f, s) != 0);
+            st.exec_modes(&mut t.g.m, main, rank_width(f, s) != 0, s.paired);
         }
         None => {
             if let Some(mode) = t.g.mode {
@@ -1293,7 +1339,10 @@ fn build_once<'a>(
 
 impl Tr<'_> {
     fn var(&self, reg: Reg, mask: bool) -> R<u32> {
-        match self.vars.get(&(reg, mask)) {
+        let high = (self.half == 1)
+            .then(|| self.vars_high.get(&(reg, mask)))
+            .flatten();
+        match high.or_else(|| self.vars.get(&(reg, mask))) {
             Some(v) => Ok(*v),
             None => bad("a register has no variable"),
         }
@@ -1389,6 +1438,19 @@ impl Tr<'_> {
             let bit = self.mask_bit(&[o]);
             o = Opd::B(self.cooperative_any(bit)?);
         }
+        if self.per_half && reg == Reg::Scc && self.s.masks.scc_of.contains_key(&val) {
+            // half 0 keeps its bit, half 1 votes over both and the wave
+            let low = self.scc_low.expect("a paired program");
+            let bit = self.mask_bit(&[o]);
+            if self.half == 0 {
+                self.g.store(low, bit);
+                return Ok(());
+            }
+            let tb = self.g.t_bool();
+            let other = self.g.load(tb, low);
+            let both = self.g.bor(other, bit);
+            o = Opd::B(self.g.any(both));
+        }
         let mask = self.s.masks.is_mask(val);
         let var = self.var(reg, mask)?;
         let x = match (o, mask) {
@@ -1424,11 +1486,48 @@ impl Tr<'_> {
         Ok(())
     }
 
+    /// `Structured::paired`: whether `i` holds per-lane values or effects, so is emitted
+    /// once for each of the two console lanes of the invocation. Scalar code runs once.
+    fn runs_per_half(&self, i: &Inst) -> bool {
+        self.s.paired
+            && (crate::shader::structure::is_vector(&i.instr)
+                || i.dsts
+                    .iter()
+                    .any(|(r, v)| matches!(r, Reg::V(_)) || self.s.masks.is_mask(*v)))
+    }
+
+    /// Writes a phi's constant input: to both lanes' variables in a paired program.
+    fn write_both(&mut self, reg: Reg, val: Val, o: Opd<Gen>) -> R<()> {
+        self.write(reg, val, o)?;
+        if self
+            .vars_high
+            .contains_key(&(reg, self.s.masks.is_mask(val)))
+        {
+            self.half = 1;
+            let done = self.write(reg, val, o);
+            self.half = 0;
+            done?;
+        }
+        Ok(())
+    }
+
     fn code(&mut self, b: usize) -> R<()> {
         self.cur_block = b;
         let f = self.f;
         let blk = &f.blocks[b];
-        for (k, i) in blk.insts.iter().enumerate() {
+        let halves: Vec<u32> = blk
+            .insts
+            .iter()
+            .map(|i| if self.runs_per_half(i) { 2 } else { 1 })
+            .collect();
+        for (k, i, half) in blk
+            .insts
+            .iter()
+            .enumerate()
+            .flat_map(|(k, i)| (0..halves[k]).map(move |half| (k, i, half)))
+        {
+            self.half = half;
+            self.per_half = halves[k] == 2;
             self.g.check_size(self.host.max_module_words)?;
             if self.stage.as_ref().is_some_and(|s| s.skip_interpolation(i)) {
                 continue;
@@ -2091,6 +2190,8 @@ impl Tr<'_> {
                 self.write(*reg, *val, o)?;
             }
         }
+        self.half = 0;
+        self.per_half = false;
         if let Term::Branch { op, cond, .. } = &blk.term {
             let c = match self.demote_cond(b) {
                 Some(c) => c,
@@ -2110,12 +2211,12 @@ impl Tr<'_> {
                     }
                     if self.zero_phi_edge(b, phi.dst) {
                         let zero = Opd::V(self.g.k(0));
-                        self.write(phi.reg, phi.dst, zero)?;
+                        self.write_both(phi.reg, phi.dst, zero)?;
                         continue;
                     }
                     if matches!(s, Src::Const(_)) {
                         let o = self.read(*s)?;
-                        self.write(phi.reg, phi.dst, o)?;
+                        self.write_both(phi.reg, phi.dst, o)?;
                     }
                 }
             }
@@ -2797,14 +2898,24 @@ impl Tr<'_> {
                     self.g.op(Op::INotEqual, tb, &[v, z])
                 }
             };
-            if self.s.cooperative {
+            if self.s.cooperative || self.s.paired {
                 for &v in &t.vals[1..] {
                     let operand = self.read(Src::Val(v))?;
                     let next = self.mask_bit(&[operand]);
                     bit = self.g.bor(bit, next);
                 }
             }
-            if matches!(k, BranchKind::Quad(_)) {
+            if self.s.paired {
+                self.half = 1;
+                for &v in &t.vals {
+                    let operand = self.read(Src::Val(v))?;
+                    let next = self.mask_bit(&[operand]);
+                    bit = self.g.bor(bit, next);
+                }
+                self.half = 0;
+                // the wave goes in when any lane of either half does
+                bit = self.g.any(bit);
+            } else if matches!(k, BranchKind::Quad(_)) {
                 // the host subgroup goes in when any invocation does
                 bit = self.g.any(bit);
             } else if matches!(k, BranchKind::Wave(_)) {
