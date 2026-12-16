@@ -900,6 +900,9 @@ fn paired_lds_compare_swap_elects_one_lane_per_wave_on_a_device() {
         "v_mov_b32 v6, 0",
         "v_lshlrev_b32 v7, 2, v2",
         "v_add_nc_u32 v5, 1000, v0",
+        // LDS starts undefined
+        "ds_write_b32 v7, v6",
+        "s_barrier",
         "ds_cmpst_rtn_b32 v10, v7, v6, v5",
         "s_barrier",
         "ds_read_b32 v11, v7",
