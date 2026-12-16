@@ -833,6 +833,9 @@ struct Tr<'a> {
     barrier_flow: Option<Vec<bool>>,
     /// The scalar variable of each spill slot `(vgpr, lane)` (`LaneUse::Slot*`).
     slots: HashMap<(u16, u8), u32>,
+    /// `Structured::paired`: the spill slots of console lane `n + 32` (a spilled mask is a
+    /// per-lane bit).
+    slots_high: HashMap<(u16, u8), u32>,
     /// The variable keeping each value a whole-wave section reduces (`LaneUse::WaveOut`), as
     /// its definition left it: the section may reuse the register afterwards.
     leaves: HashMap<Val, u32>,
@@ -1169,6 +1172,15 @@ fn build_once<'a>(
             });
         }
     }
+    let mut slots_high = HashMap::default();
+    if s.paired {
+        for &(vgpr, lane) in slots.keys() {
+            let v = g.m.global_var(pu, StorageClass::Private, Some(zero));
+            g.m.name(v, &format!("slot_v{vgpr}_{lane}_hi"));
+            iface.push(v);
+            slots_high.insert((vgpr, lane), v);
+        }
+    }
     let mut leaves: HashMap<Val, u32> = HashMap::default();
     for u in s.masks.lanes.values() {
         if let LaneUse::WaveOut { leaf, .. } = *u {
@@ -1221,6 +1233,7 @@ fn build_once<'a>(
         cur_block: 0,
         barrier_flow: None,
         slots,
+        slots_high,
         leaves,
         early_counts,
         exchange_vars: None,
@@ -1494,6 +1507,7 @@ impl Tr<'_> {
     /// once for each of the two console lanes of the invocation. Scalar code runs once.
     fn runs_per_half(&self, i: &Inst) -> bool {
         self.s.paired
+            && !self.paired_lane_read(i)
             && (crate::shader::structure::is_vector(&i.instr)
                 || i.dsts
                     .iter()
@@ -1587,6 +1601,17 @@ impl Tr<'_> {
                 }));
             }
             let lane_use = self.s.masks.lanes.get(&i.instr.at).copied();
+            if self.paired_lane_read(i) {
+                let value = if i.instr.name() == "v_readfirstlane_b32" {
+                    let pred = |t: &mut Self| t.exec_pred_as(b, k, i, true);
+                    self.paired_first_lane(i.srcs[0][0], pred)?
+                } else {
+                    self.paired_read_lane(i.srcs[0][0], i.srcs[1][0])?
+                };
+                let (reg, val) = i.dsts[0];
+                self.write(reg, val, Opd::V(value))?;
+                continue;
+            }
             if self.s.cooperative
                 && i.instr.name() == "v_readfirstlane_b32"
                 && matches!(
@@ -1638,13 +1663,13 @@ impl Tr<'_> {
                             self.g.select(b, one, zero)
                         }
                     };
-                    let var = self.slots[&(vgpr, lane)];
+                    let var = self.slot(vgpr, lane);
                     self.g.store(var, x);
                     continue;
                 }
                 Some(LaneUse::SlotRead { vgpr, lane }) => {
                     let tu = self.g.t_u32();
-                    let var = self.slots[&(vgpr, lane)];
+                    let var = self.slot(vgpr, lane);
                     let x = self.g.load(tu, var);
                     let (reg, val) = i.dsts[0];
                     self.write(reg, val, Opd::V(x))?;
@@ -1902,7 +1927,10 @@ impl Tr<'_> {
                 Some(LaneUse::BallotCount | LaneUse::FirstSet | LaneUse::Rank) => {
                     let bit = self.mask_bit(&srcs[0]);
                     let bit = self.without_helpers(bit, &i.srcs[0]);
-                    let r = if self.s.cooperative || self.s.exchange.contains(&i.instr.at) {
+                    let r = if self.s.cooperative
+                        || self.s.paired
+                        || self.s.exchange.contains(&i.instr.at)
+                    {
                         let [lo, hi] = self.mask_words(i)?;
                         match lane_use {
                             Some(LaneUse::FirstSet) => self.first_mask_bit([lo, hi]),
@@ -1949,7 +1977,22 @@ impl Tr<'_> {
                     let (a, b) = (self.mask_bit(&srcs[0]), self.mask_bit(&srcs[1]));
                     let a = self.without_helpers(a, &i.srcs[0]);
                     let b = self.without_helpers(b, &i.srcs[1]);
-                    let same = if matches!(u, LaneUse::MaskZero { .. }) {
+                    let same = if self.s.paired {
+                        let zero = matches!(u, LaneUse::MaskZero { .. });
+                        let mut any = self.g.kb(false);
+                        for half in 0..2 {
+                            let a = self.half_bit(&i.srcs[0], half)?;
+                            let b = self.half_bit(&i.srcs[1], half)?;
+                            let differs = if zero {
+                                self.g.bor(a, b)
+                            } else {
+                                self.g.bxor(a, b)
+                            };
+                            any = self.g.bor(any, differs);
+                        }
+                        let any = self.g.any(any);
+                        self.g.bnot(any)
+                    } else if matches!(u, LaneUse::MaskZero { .. }) {
                         // the mask against zero: one operand is a mask, the other all zero
                         let bit = self.g.bor(a, b);
                         let any = if self.s.cooperative {
@@ -2028,7 +2071,10 @@ impl Tr<'_> {
                     };
                     let bit = self.read(e)?;
                     let bit = self.mask_bit(&[bit]);
-                    let first = if self.s.cooperative || self.s.exchange.contains(&i.instr.at) {
+                    let first = if self.s.paired {
+                        let words = self.paired_words(&[e])?;
+                        self.first_mask_bit(words)
+                    } else if self.s.cooperative || self.s.exchange.contains(&i.instr.at) {
                         // the console wave's mask through workgroup memory, in console order
                         let words = self.exchange_mask([bit; 2])?;
                         self.first_mask_bit(words)
@@ -2181,6 +2227,14 @@ impl Tr<'_> {
                 return bad("an instruction returned the wrong number of results");
             }
             for ((reg, val), mut o) in i.dsts.iter().zip(res) {
+                if self.s.paired
+                    && i.instr.enc == crate::shader::gfx10::Enc::Smem
+                    && i.instr.name().contains("load")
+                {
+                    // one console scalar load per wave
+                    let x = self.bits_of(o);
+                    o = Opd::V(self.g.broadcast_first(x));
+                }
                 if self.s.cooperative
                     && i.instr.enc == crate::shader::gfx10::Enc::Smem
                     && i.instr.name().contains("load")
@@ -2365,7 +2419,7 @@ impl Tr<'_> {
                 self.f,
                 &self.s.masks,
                 i,
-                self.s.cooperative,
+                self.s.cooperative || self.s.paired,
             ),
             _ => None,
         };
@@ -2376,9 +2430,13 @@ impl Tr<'_> {
         let mut bits = [self.g.kb(false); 2];
         let mut uniform_words = [None; 2];
         for (k, src) in i.srcs[operand].iter().enumerate() {
-            let x = self.read(*src)?;
             let half = half.map_or(k, usize::from);
-            bits[half] = self.mask_bit(&[x]);
+            bits[half] = if self.s.paired {
+                self.half_bit(std::slice::from_ref(src), half as u32)?
+            } else {
+                let x = self.read(*src)?;
+                self.mask_bit(&[x])
+            };
             // A scalar word proved all-zero/all-one also describes absent lanes. A
             // ballot alone would lose those bits in a partial wave.
             if matches!(src, Src::Val(v) if self.s.masks.uniform.get(v) == Some(&None)) {
@@ -2386,7 +2444,9 @@ impl Tr<'_> {
                 uniform_words[half] = Some(self.g.select(bits[half], ones, zero));
             }
         }
-        let mut words = if self.s.exchange.contains(&i.instr.at) {
+        let mut words = if self.s.paired {
+            bits.map(|bit| self.subgroup_word(bit))
+        } else if self.s.exchange.contains(&i.instr.at) {
             self.exchange_mask(bits)?
         } else if self.s.vote_width != 0 {
             [self.wave_ballot(bits[0]), self.g.k(0)]
@@ -2410,6 +2470,127 @@ impl Tr<'_> {
             debug_assert_eq!(words[1], self.g.k(0));
         }
         Ok(words)
+    }
+
+    /// The variable of a spill slot, for the console lane the code being emitted runs.
+    fn slot(&self, vgpr: u16, lane: u8) -> u32 {
+        let high = (self.half == 1)
+            .then(|| self.slots_high.get(&(vgpr, lane)))
+            .flatten();
+        *high.unwrap_or_else(|| &self.slots[&(vgpr, lane)])
+    }
+
+    /// `Structured::paired`: whether `i` reads another lane of the wave into a scalar. It
+    /// runs once per invocation and reads both halves itself.
+    fn paired_lane_read(&self, i: &Inst) -> bool {
+        self.s.paired
+            && matches!(i.instr.name(), "v_readfirstlane_b32" | "v_readlane_b32")
+            && matches!(
+                self.s.masks.lanes.get(&i.instr.at),
+                Some(
+                    LaneUse::Copy
+                        | LaneUse::Waterfall
+                        | LaneUse::FirstLane
+                        | LaneUse::ReadHostLane
+                        | LaneUse::ReadLane { .. }
+                        | LaneUse::ReadLaneDyn
+                )
+            )
+            && !i.dsts.iter().any(|(_, v)| self.s.masks.is_mask(*v))
+            && !i
+                .dsts
+                .iter()
+                .any(|(_, v)| self.code_values.has(Src::Val(*v)))
+    }
+
+    /// Runs `f` as console lane `n + 32 * half` of the invocation.
+    fn on_half<T>(&mut self, half: u32, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let old = std::mem::replace(&mut self.half, half);
+        let r = f(self);
+        self.half = old;
+        r
+    }
+
+    /// The bit of the mask operand `src` of console lane `n + 32 * half`.
+    fn half_bit(&mut self, src: &[Src], half: u32) -> R<u32> {
+        self.on_half(half, |t| {
+            let mut dwords = Vec::with_capacity(src.len());
+            for &s in src {
+                dwords.push(t.read(s)?);
+            }
+            Ok(t.mask_bit(&dwords))
+        })
+    }
+
+    /// The dword `src` holds in console lane `n + 32 * half`.
+    fn half_value(&mut self, src: Src, half: u32) -> R<u32> {
+        self.on_half(half, |t| {
+            let x = t.read(src)?;
+            Ok(t.bits_of(x))
+        })
+    }
+
+    /// `pred` of the 32 invocations as one dword: bit `n` is host subgroup lane `n`, so the
+    /// word of half `h` of a console wave is the ballot of its lanes `n + 32 * h`, in order.
+    fn subgroup_word(&mut self, pred: u32) -> u32 {
+        let ballot = self.g.ballot(pred);
+        let tu = self.g.t_u32();
+        self.g.op(Op::CompositeExtract, tu, &[ballot, 0])
+    }
+
+    /// The console words of a lane mask, from both lanes of every invocation.
+    fn paired_words(&mut self, src: &[Src]) -> R<[u32; 2]> {
+        let mut words = [0; 2];
+        for (half, word) in words.iter_mut().enumerate() {
+            let bit = self.half_bit(src, half as u32)?;
+            *word = self.subgroup_word(bit);
+        }
+        Ok(words)
+    }
+
+    /// `v_readfirstlane` on the console wave: the first lane EXEC lets run, of the lower half,
+    /// else of the upper, else lane 0. `pred` gives the EXEC bit of the current half.
+    fn paired_first_lane(
+        &mut self,
+        src: Src,
+        pred: impl Fn(&mut Self) -> R<Option<u32>>,
+    ) -> R<u32> {
+        let mut lane = [0; 2];
+        let mut any = [0; 2];
+        let mut value = [0; 2];
+        for half in 0..2 {
+            let x = self.half_value(src, half)?;
+            let e = self.on_half(half, &pred)?;
+            let e = e.unwrap_or_else(|| self.g.kb(true));
+            let word = self.subgroup_word(e);
+            let zero = self.g.k(0);
+            let h = half as usize;
+            any[h] = self.g.icmp(ICmp::Ne, word, zero);
+            let first = self.g.iun(IUn::FindLsb, word);
+            lane[h] = self.g.select(any[h], first, zero);
+            value[h] = self.g.shuffle(x, lane[h]);
+        }
+        let upper = self.g.select(any[1], value[1], value[0]);
+        Ok(self.g.select(any[0], value[0], upper))
+    }
+
+    /// `v_readlane` on the console wave, whatever EXEC holds. The lane (the low six bits) is a
+    /// scalar, so the same in every invocation of the subgroup.
+    fn paired_read_lane(&mut self, src: Src, lane: Src) -> R<u32> {
+        let low = self.half_value(src, 0)?;
+        let high = self.half_value(src, 1)?;
+        if let Src::Const(c) = lane {
+            let (x, at) = (if c & 32 == 0 { low } else { high }, self.g.k(c & 31));
+            return Ok(self.g.shuffle(x, at));
+        }
+        let n = self.half_value(lane, 0)?;
+        let (mask, bit5, zero) = (self.g.k(31), self.g.k(32), self.g.k(0));
+        let at = self.g.ibin(IBin::And, n, mask);
+        let low = self.g.shuffle(low, at);
+        let high = self.g.shuffle(high, at);
+        let side = self.g.ibin(IBin::And, n, bit5);
+        let side = self.g.icmp(ICmp::Ne, side, zero);
+        Ok(self.g.select(side, high, low))
     }
 
     fn first_mask_bit(&mut self, [lo, hi]: [u32; 2]) -> u32 {
@@ -2576,6 +2757,10 @@ impl Tr<'_> {
     /// Read numeric values and symbolic code offsets with the same EXEC and pixel
     /// helper policy. The latter must not bypass the ordinary first-lane checks.
     fn first_lane_value(&mut self, b: usize, k: usize, i: &Inst, x: u32) -> R<u32> {
+        if self.s.paired {
+            // only a code offset comes here, the same in every lane (`code_address`)
+            return Ok(x);
+        }
         if self.s.cooperative {
             let pred = self.exec_pred(b, k, i)?;
             return self.cooperative_first(x, pred);

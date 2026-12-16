@@ -2338,6 +2338,10 @@ impl Tr<'_> {
             return Ok(false);
         }
         for (dst, (reg, val)) in i.dsts.iter().enumerate() {
+            if self.s.paired && matches!(reg, Reg::V(_)) {
+                // the code offsets have one variable per register, not one per half
+                return super::bad("a code address in a VGPR of a paired program");
+            }
             match self.code_values.kind(Src::Val(*val)) {
                 Some(CodeKind::Low(..)) => {
                     let first_lane = i.instr.name() == "v_readfirstlane_b32";

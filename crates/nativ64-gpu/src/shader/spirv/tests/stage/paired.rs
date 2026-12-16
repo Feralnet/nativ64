@@ -184,10 +184,11 @@ fn paired_form_refuses_what_it_cannot_run() {
         e.contains("barrier outside workgroup-converged flow"),
         "{e}"
     );
+    // shuffles within a half are not lowered yet
     let mut lines = CS_BUFFER.to_vec();
-    lines.push("[w64] v_readfirstlane_b32 s5, v0");
+    lines.push("ds_swizzle_b32 v1, v0 offset:0x8000");
     let e = paired(&cs_blob(&lines, &CsSpec::new(4 << 1, [64, 1, 1]))).unwrap_err();
-    assert!(e.contains("a cross-lane use"), "{e}");
+    assert!(e.contains("a shuffle within a half"), "{e}");
     let p = cs_blob(&CS_BUFFER, &CsSpec::new(4 << 1, [96, 1, 1]));
     let e = paired(&p).unwrap_err();
     assert!(e.contains("partial"), "{e}");

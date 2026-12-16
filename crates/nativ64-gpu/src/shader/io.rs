@@ -1422,13 +1422,14 @@ fn native_wave64_takes(
 
 /// Puts a wave64 compute program in the paired form (`structure::pair_waves`) on a host of
 /// 32-lane subgroups, or says why not (the offset of the instruction, 0 for the launch).
-/// First slice: no cross-lane use but the votes of lane branches.
+/// It runs masks and lane reads; shuffles within a half and wave reductions are refused.
 pub(crate) fn prepare_paired(
     func: &ir::Func,
     st: &mut structure::Structured,
     subgroup_size: u32,
     rec: &Record,
 ) -> Result<(), (usize, String)> {
+    use structure::LaneUse;
     let at_launch = |why: &str| Err((0, why.to_string()));
     let StageData::Compute(c) = &rec.data else {
         return at_launch("only compute programs");
@@ -1442,24 +1443,44 @@ pub(crate) fn prepare_paired(
     if c.group.iter().product::<u32>() % 64 != 0 {
         return at_launch("the last console wave of the group is partial");
     }
+    let mut paired = st.clone();
+    structure::pair_waves(func, &mut paired);
     for i in func.blocks.iter().flat_map(|b| &b.insts) {
         let name = i.instr.name();
-        let why = if st.masks.lanes.contains_key(&i.instr.at) {
-            "a cross-lane use"
-        } else if name.starts_with("scratch_") {
-            "scratch memory"
-        } else if i.instr.mem.gds || name.starts_with("ds_append") || name.starts_with("ds_consume")
-        {
-            "a lane-ordered or global data share operation"
-        } else if structure::implicit_derivatives(name) {
-            "implicit derivatives"
-        } else {
-            continue;
+        let lane = paired.masks.lanes.get(&i.instr.at);
+        let why = match lane {
+            Some(
+                LaneUse::Swizzle { .. }
+                | LaneUse::Quad { .. }
+                | LaneUse::RowShift { .. }
+                | LaneUse::Gather,
+            ) => "a shuffle within a half",
+            Some(LaneUse::WaveOut { .. } | LaneUse::WaveSkip) => "a reduction over the wave",
+            Some(LaneUse::EarlyCount) => "a lane count taken before its instruction",
+            // a single mask word has no other half to take the second ballot from
+            Some(LaneUse::FirstSet | LaneUse::MaskFirst) if i.srcs[0].len() != 2 => {
+                "the first lane of one mask word"
+            }
+            _ if name.starts_with("scratch_") => "scratch memory",
+            _ if i.instr.mem.gds
+                || name.starts_with("ds_append")
+                || name.starts_with("ds_consume") =>
+            {
+                "a lane-ordered or global data share operation"
+            }
+            _ if structure::implicit_derivatives(name) => "implicit derivatives",
+            _ if i.instr.dpp.is_some() || name.starts_with("v_permlane") => "a lane permutation",
+            None if name == "v_readlane_b32" || name == "v_readfirstlane_b32" => {
+                "a lane read without a meaning"
+            }
+            _ => continue,
         };
         return Err((i.instr.at, format!("{why}: {name}")));
     }
-    let mut paired = st.clone();
-    structure::pair_waves(func, &mut paired);
+    // the mask words are the ballots of the two halves, as the cooperative mode's are
+    if let Some(d) = structure::cooperative_mask_refusal(func, &paired) {
+        return Err((d.at, d.what.to_string()));
+    }
     // Each subgroup follows its own wave's scalar path: a barrier that waves can skip or
     // repeat differently is undefined in SPIR-V.
     let flow = structure::workgroup_flow(func, &paired);
@@ -1473,13 +1494,7 @@ pub(crate) fn prepare_paired(
             }
         }
     }
-    // the evaluator takes the votes of these over the whole console wave
-    paired.exchange = func
-        .blocks
-        .iter()
-        .filter(|b| matches!(b.term, ir::Term::Branch { .. }))
-        .map(|b| b.at)
-        .collect();
+    paired.exchange.clear();
     paired.vote_width = 0;
     *st = paired;
     Ok(())

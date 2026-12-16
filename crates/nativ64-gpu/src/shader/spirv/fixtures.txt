@@ -2839,3 +2839,4 @@ faff89bf	[w64] s_cbranch_execnz -6
 8108084a	v_add_nc_u32 v4, 1, v4
 ff0a0a4a64000000	v_add_nc_u32 v5, 100, v5
 86000c2c	v_lshrrev_b32 v6, 6, v0
+0080d4d800000001	ds_swizzle_b32 v1, v0 offset:0x8000
