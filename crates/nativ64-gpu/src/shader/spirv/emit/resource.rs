@@ -25,6 +25,22 @@ use crate::shader::spirv::alu::{Backend, Ctx, Unsupported};
 use crate::shader::spirv::builder::inst;
 use crate::shader::structure::{BranchKind, Guard, LaneUse};
 
+/// How `ds_atomic32` updates the word.
+#[derive(Clone, Copy)]
+enum LdsAtomic {
+    Native(Op),
+    Loop(LdsLoop),
+}
+
+#[derive(Clone, Copy)]
+enum LdsLoop {
+    CmpSwap,
+    MaskOr,
+    RSub,
+    Inc,
+    Dec,
+}
+
 fn refuse<T>(op: &str) -> R<T> {
     Err(SpirvError::Unsupported(Unsupported {
         chunk: 9,
@@ -5168,18 +5184,77 @@ impl<'a> Tr<'a> {
         }
     }
 
-    fn ds_atomic32(&mut self, c: &Ctx<Gen>, op: Op) -> R<Vec<Opd<Gen>>> {
+    /// The 32-bit integer operations without one SPIR-V atomic, as a compare/exchange loop.
+    /// Only the paired form runs them.
+    fn ds_atomic32_loop_op(name: &str) -> Option<LdsLoop> {
+        let rest = name.strip_prefix("ds_")?;
+        let rest = rest
+            .strip_suffix("_u32")
+            .or_else(|| rest.strip_suffix("_b32"))?;
+        match rest.strip_suffix("_rtn").unwrap_or(rest) {
+            "cmpst" => Some(LdsLoop::CmpSwap),
+            "mskor" => Some(LdsLoop::MaskOr),
+            "rsub" => Some(LdsLoop::RSub),
+            "inc" => Some(LdsLoop::Inc),
+            "dec" => Some(LdsLoop::Dec),
+            _ => None,
+        }
+    }
+
+    /// The word a `LdsLoop` stores over `old`; `data` are the DATA0 and DATA1 operands
+    /// (`ds_cmpst`: the comparand, then the new value).
+    fn lds_loop_value(&mut self, op: LdsLoop, old: u32, data: [u32; 2]) -> u32 {
+        let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
+        let [a, b] = data;
+        match op {
+            LdsLoop::CmpSwap => {
+                let same = self.g.op(Op::IEqual, tb, &[old, a]);
+                self.g.select(same, b, old)
+            }
+            LdsLoop::MaskOr => {
+                let keep = self.g.op(Op::Not, tu, &[a]);
+                let kept = self.g.op(Op::BitwiseAnd, tu, &[old, keep]);
+                self.g.op(Op::BitwiseOr, tu, &[kept, b])
+            }
+            LdsLoop::RSub => self.g.op(Op::ISub, tu, &[a, old]),
+            LdsLoop::Inc => {
+                let (zero, one) = (self.g.k(0), self.g.k(1));
+                let wrap = self.g.op(Op::UGreaterThanEqual, tb, &[old, a]);
+                let next = self.g.op(Op::IAdd, tu, &[old, one]);
+                self.g.select(wrap, zero, next)
+            }
+            LdsLoop::Dec => {
+                let (zero, one) = (self.g.k(0), self.g.k(1));
+                let empty = self.g.op(Op::IEqual, tb, &[old, zero]);
+                let over = self.g.op(Op::UGreaterThan, tb, &[old, a]);
+                let wrap = self.g.op(Op::LogicalOr, tb, &[empty, over]);
+                let next = self.g.op(Op::ISub, tu, &[old, one]);
+                self.g.select(wrap, a, next)
+            }
+        }
+    }
+
+    fn ds_atomic32(&mut self, c: &Ctx<Gen>, atomic: LdsAtomic) -> R<Vec<Opd<Gen>>> {
         let i = &c.inst.instr;
         if i.mem.gds {
             return refuse(&format!("{} on GDS", i.name()));
         }
-        if c.srcs.len() != 2 || c.srcs.iter().any(|s| s.len() != 1) || c.inst.dsts.len() > 1 {
+        let operands = match atomic {
+            LdsAtomic::Loop(LdsLoop::CmpSwap | LdsLoop::MaskOr) => 3,
+            _ => 2,
+        };
+        if c.srcs.len() != operands || c.srcs.iter().any(|s| s.len() != 1) || c.inst.dsts.len() > 1
+        {
             return bad("a 32-bit DS atomic with the wrong operand width");
         }
         let (var, n) = self.lds()?;
         let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
         let addr = self.bits_of(c.srcs[0][0]);
         let data = self.bits_of(c.srcs[1][0]);
+        let second = match c.srcs.get(2) {
+            Some(src) => self.bits_of(src[0]),
+            None => data,
+        };
         // DS uses a byte address plus the complete 16-bit offset, wrapping at u32.
         let offset = self.g.k(i.mem.offset as u32 & 0xffff);
         let byte = self.g.op(Op::IAdd, tu, &[addr, offset]);
@@ -5203,33 +5278,36 @@ impl<'a> Tr<'a> {
                 let old = t.lds_update(ptr, |t, pair| {
                     let old = t.g.op(Op::ShiftRightLogical, ty, &[pair, shift]);
                     let old = t.g.op(Op::UConvert, tu, &[old]);
-                    let new = match op {
-                        Op::AtomicIAdd => t.g.op(Op::IAdd, tu, &[old, data]),
-                        Op::AtomicISub => t.g.op(Op::ISub, tu, &[old, data]),
-                        Op::AtomicAnd => t.g.op(Op::BitwiseAnd, tu, &[old, data]),
-                        Op::AtomicOr => t.g.op(Op::BitwiseOr, tu, &[old, data]),
-                        Op::AtomicXor => t.g.op(Op::BitwiseXor, tu, &[old, data]),
-                        Op::AtomicExchange => data,
-                        _ => {
-                            let (a, b, cmp) = match op {
-                                Op::AtomicSMin | Op::AtomicSMax => {
-                                    let ti = t.g.m.global(Op::TypeInt, None, &[32, 1]);
-                                    (
-                                        t.g.op(Op::Bitcast, ti, &[old]),
-                                        t.g.op(Op::Bitcast, ti, &[data]),
-                                        Op::SLessThan,
-                                    )
-                                }
-                                _ => (old, data, Op::ULessThan),
-                            };
-                            let less = t.g.op(cmp, tb, &[a, b]);
-                            let (a, b) = if matches!(op, Op::AtomicSMax | Op::AtomicUMax) {
-                                (data, old)
-                            } else {
-                                (old, data)
-                            };
-                            t.g.select(less, a, b)
-                        }
+                    let new = match atomic {
+                        LdsAtomic::Loop(op) => t.lds_loop_value(op, old, [data, second]),
+                        LdsAtomic::Native(op) => match op {
+                            Op::AtomicIAdd => t.g.op(Op::IAdd, tu, &[old, data]),
+                            Op::AtomicISub => t.g.op(Op::ISub, tu, &[old, data]),
+                            Op::AtomicAnd => t.g.op(Op::BitwiseAnd, tu, &[old, data]),
+                            Op::AtomicOr => t.g.op(Op::BitwiseOr, tu, &[old, data]),
+                            Op::AtomicXor => t.g.op(Op::BitwiseXor, tu, &[old, data]),
+                            Op::AtomicExchange => data,
+                            _ => {
+                                let (a, b, cmp) = match op {
+                                    Op::AtomicSMin | Op::AtomicSMax => {
+                                        let ti = t.g.m.global(Op::TypeInt, None, &[32, 1]);
+                                        (
+                                            t.g.op(Op::Bitcast, ti, &[old]),
+                                            t.g.op(Op::Bitcast, ti, &[data]),
+                                            Op::SLessThan,
+                                        )
+                                    }
+                                    _ => (old, data, Op::ULessThan),
+                                };
+                                let less = t.g.op(cmp, tb, &[a, b]);
+                                let (a, b) = if matches!(op, Op::AtomicSMax | Op::AtomicUMax) {
+                                    (data, old)
+                                } else {
+                                    (old, data)
+                                };
+                                t.g.select(less, a, b)
+                            }
+                        },
                     };
                     let new = t.zext(new);
                     let new = t.g.op(Op::ShiftLeftLogical, ty, &[new, shift]);
@@ -5241,8 +5319,15 @@ impl<'a> Tr<'a> {
             } else {
                 let pt = t.g.t_ptr(StorageClass::Workgroup, tu);
                 let ptr = t.g.op(Op::AccessChain, pt, &[var, idx]);
-                let (scope, sem) = (t.g.k(2), t.g.k(0)); // Workgroup, relaxed
-                t.g.op(op, tu, &[ptr, scope, sem, data])
+                match atomic {
+                    LdsAtomic::Native(op) => {
+                        let (scope, sem) = (t.g.k(2), t.g.k(0)); // Workgroup, relaxed
+                        t.g.op(op, tu, &[ptr, scope, sem, data])
+                    }
+                    LdsAtomic::Loop(op) => {
+                        t.lds_update(ptr, |t, old| t.lds_loop_value(op, old, [data, second]))
+                    }
+                }
             };
             t.g.store(tmp, old);
             Ok(())
@@ -5259,7 +5344,12 @@ impl<'a> Tr<'a> {
         let i = &c.inst.instr;
         let name = i.name();
         if let Some(op) = Self::ds_atomic32_op(name) {
-            return self.ds_atomic32(c, op).map(Some);
+            return self.ds_atomic32(c, LdsAtomic::Native(op)).map(Some);
+        }
+        if self.s.paired {
+            if let Some(op) = Self::ds_atomic32_loop_op(name) {
+                return self.ds_atomic32(c, LdsAtomic::Loop(op)).map(Some);
+            }
         }
         let Some(op) = Self::ds_atomic_op(name) else {
             if name.starts_with("ds_") && (name.contains("_src2_") || name.contains("condxchg")) {
