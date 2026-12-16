@@ -248,7 +248,7 @@ impl VkBackend<'_> {
 pub(super) mod tests {
     use super::super::draw::tests::title_memory;
     use super::super::indirect::tests::{arguments, signature};
-    use super::super::pipeline::{COMPUTE_MODULES, TEST_ASYNC_WORDS};
+    use super::super::pipeline::{COMPUTE_MODULES, TEST_ASYNC_WORDS, TEST_TRANSLATE_BUDGET};
     use super::super::replay::tests::texture;
     use super::super::tests::gpu_or_skip;
     use super::*;
@@ -898,6 +898,74 @@ pub(super) mod tests {
         );
         assert_eq!(b.draw.pipelines.len(), 25);
         assert_eq!(words_at(out, 2), [0xCAFE_0000, 0xCAFE_0001]);
+    }
+
+    /// Past the translation budget a prefetched compute pipeline is deferred raw: pending, its
+    /// dispatches skipped as compiling, then built by a worker and its dispatches replayed.
+    #[test]
+    fn a_compute_pipeline_past_the_translation_budget_is_built_later_then_dispatched() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        TEST_TRANSLATE_BUDGET.with(|c| c.set(Some(std::time::Duration::ZERO)));
+        let mut b = VkBackend::new(&g);
+        TEST_TRANSLATE_BUDGET.with(|c| c.set(None));
+        let (_, table, index) = unordered(4);
+        let out = title_memory(&[0u8; 64]);
+        let pipe = compute_pipeline(Some(WRITER));
+        let lists = [dispatch(pipe, out, index, table)];
+        b.draw.prefetch_pipelines(&lists);
+        assert_eq!(b.draw.pipelines.len(), 1);
+        // a fast worker may already have finished
+        assert!(
+            b.draw.pipelines.pending() == 1 || b.draw.pipelines.built() == 1,
+            "deferred, not refused"
+        );
+        let start = std::time::Instant::now();
+        b.execute(&lists);
+        while b.stats.dispatched == 0 {
+            assert!(start.elapsed().as_secs() < 30, "never built: {:?}", b.stats);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            b.execute(&lists);
+        }
+        assert_eq!(
+            (b.draw.pipelines.built(), b.draw.pipelines.pending()),
+            (1, 0)
+        );
+        let s = b.stats.dispatch_skips;
+        assert_eq!(
+            s.total(),
+            s.compiling,
+            "only skipped while compiling: {:?}",
+            b.stats
+        );
+        let want: Vec<u32> = (0..16).map(|i| 0xCAFE_0000 | i).collect();
+        assert_eq!(words_at(out, 16), want, "the root buffer");
+    }
+
+    /// `NATIV64_ASYNC_COMPILE=0` (every module compiled on the replay thread) has no
+    /// translation budget: nothing is deferred, the first dispatch runs.
+    #[test]
+    fn synchronous_compiles_have_no_translation_budget() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        TEST_ASYNC_WORDS.with(|c| c.set(usize::MAX));
+        TEST_TRANSLATE_BUDGET.with(|c| c.set(Some(std::time::Duration::ZERO)));
+        let mut b = VkBackend::new(&g);
+        TEST_TRANSLATE_BUDGET.with(|c| c.set(None));
+        let (_, table, index) = unordered(4);
+        let out = title_memory(&[0u8; 64]);
+        let pipes: Vec<_> = (0..3).map(|_| compute_pipeline(Some(WRITER))).collect();
+        let lists = [pipes
+            .iter()
+            .flat_map(|&p| dispatch(p, out, index, table))
+            .collect::<Vec<_>>()];
+        b.execute(&lists);
+        assert_eq!(
+            (b.stats.dispatched, b.stats.dispatch_skips.total()),
+            (3, 0),
+            "{:?}",
+            b.stats
+        );
     }
 
     #[test]

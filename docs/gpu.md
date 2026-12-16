@@ -812,6 +812,20 @@ for that submission: compiling its misses one after the other can hold it for te
   `NATIV64_ASYNC_MODULE_WORDS` raises the cap up to 12 MiB. The memory line counts the
   queued compiles. Leaving drops the
   queue and waits only for the compiles in flight.
+- **Translation budget** (`pipeline.rs` `defer_compute`): driver compiles are asynchronous but
+  translation runs on the replay thread, and a cold translation cache held single executes up to
+  minutes, long enough for a title's streaming threads (running in wall time) to overflow
+  structures sized for its own frame pace. An execute therefore spends at most
+  `NATIV64_TRANSLATE_BUDGET_MS` (default 100; `off`: no budget) translating: past it, every
+  remaining compute pipeline of the batch (`prefetch`) or lookup (`get`, counted since the last
+  `prefetch` began) is deferred raw to the compile worker like a giant module, and its
+  dispatches are skipped while pending. Graphics pipelines have no raw path and still translate
+  synchronously; the budget is off for selected offline work and with
+  `NATIV64_ASYNC_COMPILE=0`. One log line per batch gives the count deferred and how many of the
+  deferred the worker built or refused so far, and a translation of one second or more is
+  logged (first 200 per process). The workers make the layouts of static samplers once per
+  sampler list (`LayoutFactory::made`), so hundreds of deferred modules stay far below the
+  device's sampler limit.
 - **Compile memory budget**: the driver's compiler holds many times a module's size in host
   memory, so every compile thread first takes a permit from one budget of SPIR-V words in
   flight, `NATIV64_COMPILE_WORDS` (default 524288, i.e. 2 MiB). A module bigger than the

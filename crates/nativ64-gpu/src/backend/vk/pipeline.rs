@@ -138,6 +138,8 @@ struct BuildEnv {
     subgroups: super::subgroup::Subgroups,
     host: crate::shader::spirv::Host,
     factory: super::bindless::LayoutFactory,
+    /// The tests' module standing for the translation (taken on the replay thread).
+    injected: Option<Injected>,
 }
 
 /// A pipeline's key: its serial, whether it is the rectangle-list variant (it has a geometry
@@ -176,6 +178,8 @@ struct Done {
     key: Key,
     made: Result<DoneMade, String>,
     ms: u128,
+    /// The job was a compute module deferred raw (see `RAW_DEFERRED`).
+    raw: bool,
     /// Words of the module(s) and the process's resident memory growth while it compiled
     /// (KiB; other compiles in flight share it).
     words: usize,
@@ -327,6 +331,7 @@ impl Worker {
                             return;
                         }
                         let _ = sent.send(Done {
+                            raw: matches!(job.work, Work::ComputeRaw { .. }),
                             key: job.key,
                             made,
                             ms,
@@ -938,12 +943,17 @@ pub struct Pipelines<'g> {
     waited: u128,
     /// Serials evicted by the residency budget (to count their rebuilds).
     evicted: HashSet<u64>,
+    /// Translation budget of one execute (`None`: unbounded), and the translation time spent
+    /// by `get` since the last `prefetch` started.
+    budget: Option<Duration>,
+    spent: Duration,
 }
 
 impl<'g> Pipelines<'g> {
     /// Selected offline work must wait for its pipelines rather than skip pending builds.
     pub(super) fn synchronous(&mut self) {
         self.async_words = usize::MAX;
+        self.budget = None;
     }
 
     /// Pipelines built or refused so far.
@@ -959,6 +969,10 @@ impl<'g> Pipelines<'g> {
             async_words: async_words(),
             waited: 0,
             evicted: HashSet::default(),
+            // `NATIV64_ASYNC_COMPILE=0` compiles everything on the replay thread: nothing
+            // is deferred, whatever the translation time
+            budget: translate_budget().filter(|_| async_words() != usize::MAX),
+            spent: Duration::ZERO,
         }
     }
 
@@ -1005,6 +1019,9 @@ impl<'g> Pipelines<'g> {
             };
             let b = b.clone();
             slot.last_used = self.gpu.pipeline_use_stamp();
+            if done.raw {
+                RAW_DEFERRED[usize::from(done.made.is_err())].fetch_add(1, Ordering::Relaxed);
+            }
             slot.outcome = match done.made {
                 Ok(DoneMade::Built(built)) => {
                     self.gpu.pipeline_added();
@@ -1189,12 +1206,12 @@ impl<'g> Pipelines<'g> {
             // a giant compute module is deferred whole: translating it here would stall the
             // frame for seconds (the title's pool-exhaustion window), so the worker translates
             // it and this thread only queues it, skipping the draw or dispatch meanwhile
-            let built = match giant_raw(pd) {
+            let built = match defer_compute(self.spent, self.budget, pd) {
                 Some(raw) => {
                     let g = shared.lock().unwrap_or_else(|e| e.into_inner());
                     Ok(Made::DeferredRaw(
                         raw.to_vec(),
-                        Arc::new(build_env(gpu, g.0)),
+                        Arc::new(build_env(gpu, g.0, injected(pd.serial))),
                     ))
                 }
                 None => {
@@ -1207,6 +1224,7 @@ impl<'g> Pipelines<'g> {
                     compile(gpu, &layouts_of(&shared), &job, formats)
                 }
             };
+            self.spent += t0.elapsed();
             profile::exec_add(profile::Exec::Pipelines, 1);
             profile::exec_since(profile::Exec::PipelineNs, t0);
             if self.evicted.remove(&pd.serial) {
@@ -1241,6 +1259,9 @@ impl<'g> Pipelines<'g> {
     ) {
         let gpu = self.gpu;
         self.drain();
+        self.spent = Duration::ZERO;
+        let budget = self.budget;
+        let budget_deferred = AtomicUsize::new(0);
         let async_words = self.async_words;
         let key = |pd: &PipelineData, rect| (pd.serial, rect, Vec::new(), gpu.subgroups.size);
         let mut seen = HashSet::default();
@@ -1279,11 +1300,15 @@ impl<'g> Pipelines<'g> {
         let take = |job: &Job<'_>| {
             // a giant compute module is deferred whole, not translated here: this batch may
             // run on the replay thread, and translating a million-word module stalls the frame
-            if let Some(raw) = giant_raw(job.pd) {
+            // past the batch's translation budget every remaining compute job is deferred too
+            if let Some(raw) = defer_compute(t0.elapsed(), budget, job.pd) {
+                if giant_raw(job.pd).is_none() {
+                    budget_deferred.fetch_add(1, Ordering::Relaxed);
+                }
                 let g = shared.lock().unwrap_or_else(|e| e.into_inner());
                 return Ok(Made::DeferredRaw(
                     raw.to_vec(),
-                    Arc::new(build_env(gpu, g.0)),
+                    Arc::new(build_env(gpu, g.0, job.injected.clone())),
                 ));
             }
             // a prefetch compile counts against the same in-flight budget as the slow lane's:
@@ -1293,7 +1318,10 @@ impl<'g> Pipelines<'g> {
             // holds it for as long as the driver takes (over ten minutes for one graphics
             // pipeline), and the replay thread froze behind it
             let _permit = (async_words != 0).then(|| CompileBudget::acquire(PREFETCH_WORDS));
-            compile(gpu, &layouts, job, &[])
+            let began = Instant::now();
+            let made = compile(gpu, &layouts, job, &[]);
+            log_slow_translation(job.pd, began.elapsed());
+            made
         };
         // a few jobs at a time, settled as they finish: their translated modules are freed (or
         // sent to the slow lane) before the next ones, instead of the whole batch's buffers
@@ -1318,6 +1346,16 @@ impl<'g> Pipelines<'g> {
         }
         profile::exec_add(profile::Exec::Pipelines, jobs.len() as u64);
         profile::exec_since(profile::Exec::PipelineNs, t0);
+        let deferred = budget_deferred.load(Ordering::Relaxed);
+        if deferred > 0 {
+            eprintln!(
+                "nativ64-gpu: translation budget: deferred {deferred} compute pipelines after {} ms \
+                 (so far: {} built, {} failed of the deferred)",
+                budget.map_or(0, |b| b.as_millis()),
+                RAW_DEFERRED[0].load(Ordering::Relaxed),
+                RAW_DEFERRED[1].load(Ordering::Relaxed)
+            );
+        }
         if t0.elapsed() >= profile::SLOW_EXECUTE {
             eprintln!(
                 "nativ64-gpu: compiled {} pipelines on up to {workers} threads in {} ms",
@@ -3111,12 +3149,81 @@ fn giant_raw(pd: &PipelineData) -> Option<&[u8]> {
     (bytes.len() / 4 > GIANT_RAW_WORDS).then_some(bytes)
 }
 
-/// The owned context a worker needs to translate and lay out a giant module.
-fn build_env(gpu: &Gpu, bindless: &Bindless<'_>) -> BuildEnv {
+#[cfg(test)]
+thread_local! {
+    /// The translation budget of the `Pipelines` made by this thread: none by default, so
+    /// that a slow test machine defers no module.
+    pub(super) static TEST_TRANSLATE_BUDGET: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn translate_budget() -> Option<Duration> {
+    TEST_TRANSLATE_BUDGET.with(|c| c.get())
+}
+
+/// Translation time one execute may spend before its compute pipelines are deferred raw:
+/// `NATIV64_TRANSLATE_BUDGET_MS` (unset: 100 ms; a number of ms; `off`: no budget).
+#[cfg(not(test))]
+fn translate_budget() -> Option<Duration> {
+    static BUDGET: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *BUDGET
+        .get_or_init(|| parse_budget(std::env::var("NATIV64_TRANSLATE_BUDGET_MS").ok().as_deref()))
+}
+
+fn parse_budget(value: Option<&str>) -> Option<Duration> {
+    const DEFAULT_MS: u64 = 100;
+    match value.map(str::trim) {
+        None => Some(Duration::from_millis(DEFAULT_MS)),
+        Some(v) if v.eq_ignore_ascii_case("off") => None,
+        Some(v) => Some(Duration::from_millis(v.parse().unwrap_or(DEFAULT_MS))),
+    }
+}
+
+/// The compute stage of `pd` when the job must be deferred whole (translated by a worker):
+/// its raw module is giant, or the execute's translation `budget` is already `spent`.
+/// A cold cache otherwise translates hundreds of modules in one execute and holds the title
+/// up past its own timing windows. Graphics pipelines have no raw path: never deferred.
+fn defer_compute(spent: Duration, budget: Option<Duration>, pd: &PipelineData) -> Option<&[u8]> {
+    if let Some(raw) = giant_raw(pd) {
+        return Some(raw);
+    }
+    if pd.graphics.is_some() {
+        return None;
+    }
+    let over = budget.is_some_and(|b| spent >= b);
+    over.then(|| stage(pd, "compute")).flatten()
+}
+
+/// Raw-deferred compute jobs the worker answered so far: `[built, failed]`.
+static RAW_DEFERRED: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+/// Logs one synchronous translation that took a second or more (the first 200 per process).
+fn log_slow_translation(pd: &PipelineData, took: Duration) {
+    static LOGGED: AtomicUsize = AtomicUsize::new(0);
+    if took < Duration::from_secs(1) || LOGGED.fetch_add(1, Ordering::Relaxed) >= 200 {
+        return;
+    }
+    let words: usize = pd.stages.iter().map(|s| s.bytes.len() / 4).sum();
+    let kind = if pd.graphics.is_some() {
+        "graphics"
+    } else {
+        "compute"
+    };
+    eprintln!(
+        "nativ64-gpu: slow translation: {kind} pipeline {} ({words} raw words) took {} ms",
+        pd.serial,
+        took.as_millis()
+    );
+}
+
+/// The owned context a worker needs to translate and lay out a module deferred raw.
+fn build_env(gpu: &Gpu, bindless: &Bindless<'_>, injected: Option<Injected>) -> BuildEnv {
     BuildEnv {
         subgroups: gpu.subgroups,
         host: gpu.host(),
         factory: bindless.factory(),
+        injected,
     }
 }
 
@@ -3126,39 +3233,44 @@ fn build_env(gpu: &Gpu, bindless: &Bindless<'_>) -> BuildEnv {
 fn build_raw_compute(job: &Slow, bytes: &[u8], env: &BuildEnv) -> Result<Built, String> {
     let mut required = 0u32;
     let mut full_subgroups = false;
-    let cs = parse_stage(bytes, "compute")?;
-    let host = env.subgroups.size;
-    let t = match super::tcache::translate_stage(bytes, &cs, host, env.host) {
-        Err(e)
-            if host != 32
-                && e.contains("a wave32 program")
-                && env.subgroups.can_require(vk::ShaderStageFlags::COMPUTE, 32) =>
-        {
-            required = 32;
-            super::tcache::translate_stage(bytes, &cs, 32, env.host)?
+    let (mut words, samplers, rows, pointers) = match &env.injected {
+        Some((words, rows)) => (words.clone(), Vec::new(), rows.clone(), Vec::new()),
+        None => {
+            let cs = parse_stage(bytes, "compute")?;
+            let host = env.subgroups.size;
+            let t = match super::tcache::translate_stage(bytes, &cs, host, env.host) {
+                Err(e)
+                    if host != 32
+                        && e.contains("a wave32 program")
+                        && env.subgroups.can_require(vk::ShaderStageFlags::COMPUTE, 32) =>
+                {
+                    required = 32;
+                    super::tcache::translate_stage(bytes, &cs, 32, env.host)?
+                }
+                Err(e)
+                    if host != 64
+                        && e.contains("a wave64 program with a rank in a mask")
+                        && env.subgroups.can_require(vk::ShaderStageFlags::COMPUTE, 64) =>
+                {
+                    required = 64;
+                    super::tcache::translate_stage(bytes, &cs, 64, env.host)?
+                }
+                t => t?,
+            };
+            if t.full_subgroups != 0 {
+                required = env.subgroups.full_size(t.full_subgroups)?;
+                full_subgroups = true;
+            }
+            if t.memory_addresses {
+                return Err("a stage that reads memory through an address it loaded".into());
+            }
+            let rows = cs.record().map(|r| r.layout.clone()).unwrap_or_default();
+            (t.words, t.samplers, rows, t.pointers)
         }
-        Err(e)
-            if host != 64
-                && e.contains("a wave64 program with a rank in a mask")
-                && env.subgroups.can_require(vk::ShaderStageFlags::COMPUTE, 64) =>
-        {
-            required = 64;
-            super::tcache::translate_stage(bytes, &cs, 64, env.host)?
-        }
-        t => t?,
     };
-    if t.full_subgroups != 0 {
-        required = env.subgroups.full_size(t.full_subgroups)?;
-        full_subgroups = true;
-    }
-    if t.memory_addresses {
-        return Err("a stage that reads memory through an address it loaded".into());
-    }
-    let rows = cs.record().map(|r| r.layout.clone()).unwrap_or_default();
-    let mut words = t.words;
     env.subgroups
         .adapt(&mut words, vk::ShaderStageFlags::COMPUTE)?;
-    let layouts = env.factory.make(&t.samplers)?;
+    let layouts = env.factory.make(&samplers)?;
     validate(&words, "compute");
     fits(
         &[("compute", &words)],
@@ -3175,7 +3287,7 @@ fn build_raw_compute(job: &Slow, bytes: &[u8], env: &BuildEnv) -> Result<Built, 
         task: false,
         layouts,
         rows,
-        pointers: t.pointers,
+        pointers,
         color: Vec::new(),
         depth: None,
         vertex_slots: Vec::new(),
@@ -3191,7 +3303,7 @@ fn build_raw_compute(job: &Slow, bytes: &[u8], env: &BuildEnv) -> Result<Built, 
         &words,
         required,
         full_subgroups,
-        &t.samplers,
+        &samplers,
         job.helper_slot,
     )?;
     Ok(built)
@@ -3470,6 +3582,37 @@ mod tests {
         assert_eq!(raw.len(), 4 * (super::GIANT_RAW_WORDS + 1));
         let small = crate::d3d12::pipeline::test_compute(3, vec![0u8; 4096]);
         assert!(super::giant_raw(&small).is_none());
+    }
+
+    #[test]
+    fn the_translation_budget_defers_compute_jobs_once_spent() {
+        use std::time::Duration as D;
+        let small = crate::d3d12::pipeline::test_compute(1, vec![0u8; 4096]);
+        let b = Some(D::from_millis(100));
+        assert!(super::defer_compute(D::from_millis(99), b, &small).is_none());
+        assert_eq!(
+            super::defer_compute(D::from_millis(100), b, &small).map(<[u8]>::len),
+            Some(4096)
+        );
+        // no budget: only giants are deferred
+        assert!(super::defer_compute(D::from_secs(999), None, &small).is_none());
+        let giant =
+            crate::d3d12::pipeline::test_compute(2, vec![0u8; 4 * (super::GIANT_RAW_WORDS + 1)]);
+        assert!(super::defer_compute(D::ZERO, None, &giant).is_some());
+        // a graphics pipeline has no raw path
+        let mut gfx = crate::d3d12::pipeline::test_compute(3, vec![0u8; 4096]);
+        gfx.graphics = Some(Default::default());
+        assert!(super::defer_compute(D::from_secs(999), b, &gfx).is_none());
+    }
+
+    #[test]
+    fn the_translation_budget_env_parses_unset_number_and_off() {
+        use std::time::Duration as D;
+        assert_eq!(super::parse_budget(None), Some(D::from_millis(100)));
+        assert_eq!(super::parse_budget(Some("250")), Some(D::from_millis(250)));
+        assert_eq!(super::parse_budget(Some("0")), Some(D::ZERO));
+        assert_eq!(super::parse_budget(Some("off")), None);
+        assert_eq!(super::parse_budget(Some("junk")), Some(D::from_millis(100)));
     }
 
     #[test]
