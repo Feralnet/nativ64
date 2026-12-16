@@ -786,6 +786,29 @@ fn lanes_within(f: &Func, e: Exec, of: Exec, seen: &mut Vec<Exec>) -> bool {
 /// EXEC sees the new value, not the discarded one. The cover is lost across a phi where
 /// its EXEC could be computed again.
 fn discard_old(f: &Func) -> Vec<bool> {
+    discard_old_with(f, &mut ExecMemo::default())
+}
+
+/// What `discard_old` computes once per EXEC domain instead of once per value that reaches
+/// a reader of it: the same pair, the same answer (`f` does not change meanwhile). The
+/// searches of one value start with an empty `seen`, so a result is the same for every
+/// value that asks it.
+#[derive(Default)]
+struct ExecMemo {
+    /// The EXEC each instruction runs under, by block and index.
+    exec: HashMap<(usize, usize), Option<Exec>>,
+    lineage: HashMap<Option<Exec>, Lineage>,
+    within: HashMap<(Exec, Exec), bool>,
+    /// The EXEC of an instruction that writes whole registers, by block and index.
+    whole: HashMap<(usize, usize), Option<Exec>>,
+    settled: HashMap<(Exec, usize), bool>,
+    /// Lineages and `lanes_within` searches actually run: bounded by the distinct EXECs
+    /// read, whatever the number of values.
+    lineages_built: usize,
+    searches_run: usize,
+}
+
+fn discard_old_with(f: &Func, memo: &mut ExecMemo) -> Vec<bool> {
     enum Reader {
         Inst(usize, usize),
         Phi(usize, Val),
@@ -832,11 +855,22 @@ fn discard_old(f: &Func) -> Vec<bool> {
             let ValDef::Inst { block, index } = info.def else {
                 return false;
             };
-            let produced = exec_src(f, inst(block, index));
+            let produced = *memo
+                .exec
+                .entry((block, index))
+                .or_insert_with(|| exec_src(f, inst(block, index)));
             // the values that may hold a discarded lane, with the writes that covered some
             let mut pending: Vec<(Val, Vec<Exec>)> = vec![(Val(n as u32), Vec::new())];
+            let mut queued: HashSet<(Val, Vec<Exec>)> = HashSet::default();
+            queued.insert(pending[0].clone());
             let mut k = 0;
-            while let Some((v, covers)) = pending.get(k).cloned() {
+            let mut found = Vec::new();
+            loop {
+                pending.append(&mut found);
+                let Some((v, covers)) = pending.get(k) else {
+                    break;
+                };
+                let v = *v;
                 k += 1;
                 if k > 1024 {
                     return false;
@@ -844,13 +878,30 @@ fn discard_old(f: &Func) -> Vec<bool> {
                 for reader in &readers[v.0 as usize] {
                     let next = match *reader {
                         Reader::Inst(b, k) => {
-                            let ex = lineage(f, exec_src(f, inst(b, k)));
-                            let read = exec_src(f, inst(b, k));
+                            let read = *memo
+                                .exec
+                                .entry((b, k))
+                                .or_insert_with(|| exec_src(f, inst(b, k)));
+                            let ExecMemo {
+                                lineage: lineages,
+                                within,
+                                lineages_built,
+                                searches_run,
+                                ..
+                            } = &mut *memo;
+                            let ex = lineages.entry(read).or_insert_with(|| {
+                                *lineages_built += 1;
+                                lineage(f, read)
+                            });
                             if !ex.within(produced)
                                 && !covers.iter().chain(&produced).any(|&c| {
                                     ex.within(Some(c))
-                                        || read
-                                            .is_some_and(|e| lanes_within(f, e, c, &mut Vec::new()))
+                                        || read.is_some_and(|e| {
+                                            *within.entry((e, c)).or_insert_with(|| {
+                                                *searches_run += 1;
+                                                lanes_within(f, e, c, &mut Vec::new())
+                                            })
+                                        })
                                 })
                             {
                                 return false;
@@ -859,13 +910,22 @@ fn discard_old(f: &Func) -> Vec<bool> {
                         }
                         Reader::Phi(b, v) => {
                             let mut kept = covers.clone();
-                            kept.retain(|&c| settled(f, c, b));
+                            kept.retain(|&c| {
+                                *memo
+                                    .settled
+                                    .entry((c, b))
+                                    .or_insert_with(|| settled(f, c, b))
+                            });
                             (v, kept)
                         }
                         Reader::Old(b, k, v) => {
                             let i = inst(b, k);
                             let mut kept = covers.clone();
-                            if let Some(e) = exec_src(f, i).filter(|_| whole_write(i)) {
+                            let whole = *memo
+                                .whole
+                                .entry((b, k))
+                                .or_insert_with(|| exec_src(f, i).filter(|_| whole_write(i)));
+                            if let Some(e) = whole {
                                 if !kept.contains(&e) {
                                     kept.push(e);
                                 }
@@ -874,8 +934,8 @@ fn discard_old(f: &Func) -> Vec<bool> {
                         }
                         Reader::Term => return false,
                     };
-                    if !pending.contains(&next) {
-                        pending.push(next);
+                    if queued.insert(next.clone()) {
+                        found.push(next);
                     }
                 }
             }
@@ -2714,6 +2774,33 @@ mod tests {
             assert!(lineage(&f, *read).within(execs[0]), "{read:?}");
         }
         assert!(!lineage(&f, execs[0]).within(execs[1]));
+    }
+
+    #[test]
+    fn discard_old_runs_each_lineage_and_lane_search_once_per_exec() {
+        // many writes of one register under two EXEC domains: the work is the number of
+        // distinct EXECs read, not the number of values that reach a reader
+        let mut lines = vec![
+            "[w64] v_mbcnt_lo_u32_b32 v2, -1, 0".to_string(),
+            "[w64] v_mbcnt_hi_u32_b32 v2, -1, v2".to_string(),
+            "[w64] v_cmpx_gt_i32 9, v2".to_string(),
+            "[w64] v_cmp_ne_u32 vcc, 0, v2".to_string(),
+            "[w64] s_and_saveexec_b64 s[2:3], vcc".to_string(),
+        ];
+        for _ in 0..20 {
+            lines.push("[w64] v_mov_b32 v1, s8".to_string());
+        }
+        lines.push("[w64] s_andn2_b64 exec, exec, s[2:3]".to_string());
+        for _ in 0..20 {
+            lines.push("[w64] v_mov_b32 v1, s8".to_string());
+        }
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let f = pc_func(&refs, &[], 1);
+        let mut memo = ExecMemo::default();
+        let kept = discard_old_with(&f, &mut memo);
+        assert_eq!(kept.len(), f.vals.len());
+        assert!(memo.lineages_built <= 6, "{} lineages", memo.lineages_built);
+        assert!(memo.searches_run <= 12, "{} searches", memo.searches_run);
     }
 
     #[test]
