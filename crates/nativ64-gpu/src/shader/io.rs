@@ -1045,16 +1045,14 @@ pub fn refuse_wave(
     host_composed: bool,
 ) -> Result<HashSet<usize>, SpirvError> {
     if subgroup_size < 16
-        && st
-            .masks
-            .lanes
-            .values()
-            .any(|u| matches!(
+        && st.masks.lanes.values().any(|u| {
+            matches!(
                 u,
                 structure::LaneUse::RowShift { .. }
                     | structure::LaneUse::RowShl { .. }
                     | structure::LaneUse::RowMirror
-            ))
+            )
+        })
     {
         return Err(SpirvError::Unsupported(spirv::Unsupported {
             chunk: 7,
