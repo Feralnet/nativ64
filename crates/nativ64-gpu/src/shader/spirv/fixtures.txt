@@ -2839,4 +2839,300 @@ faff89bf	[w64] s_cbranch_execnz -6
 8108084a	v_add_nc_u32 v4, 1, v4
 ff0a0a4a64000000	v_add_nc_u32 v5, 100, v5
 86000c2c	v_lshrrev_b32 v6, 6, v0
+020088bf	[w64] s_cbranch_execz 2
 0080d4d800000001	ds_swizzle_b32 v1, v0 offset:0x8000
+ff00084ae8030000	v_add_nc_u32 v4, 1000, v0
+7e04a8be	[w64] s_mov_b64 s[40:41], exec
+050060d704010102	v_readlane_b32 s5, v4, 0
+0502147e	v_mov_b32 v10, s5
+050060d7043f0102	v_readlane_b32 s5, v4, 31
+0502167e	v_mov_b32 v11, s5
+050060d704410102	v_readlane_b32 s5, v4, 32
+0502187e	v_mov_b32 v12, s5
+050060d7047f0102	v_readlane_b32 s5, v4, 63
+05021a7e	v_mov_b32 v13, s5
+02050c7e	v_readfirstlane_b32 s6, v2
+06950793	s_mul_i32 s7, s6, 21
+07870780	s_add_u32 s7, s7, 7
+050060d7040f0002	v_readlane_b32 s5, v4, s7
+05021c7e	v_mov_b32 v14, s5
+04050a7e	v_readfirstlane_b32 s5, v4
+05021e7e	v_mov_b32 v15, s5
+0502207e	v_mov_b32 v16, s5
+090060d704070102	v_readlane_b32 s9, v4, 3
+0502227e	v_mov_b32 v17, s5
+0902247e	v_mov_b32 v18, s9
+bf06827d	[w64] v_cmp_lt_u32 vcc, 63, v3
+ff0396be0f270000	s_mov_b32 s22, 9999
+130061d7167e0102	v_writelane_b32 v19, s22, 63
+0502287e	v_mov_b32 v20, s5
+04032a7e	v_mov_b32 v21, v4
+ff0394be611e0000	s_mov_b32 s20, 7777
+150061d7140a0102	v_writelane_b32 v21, s20, 5
+ff0394beb8220000	s_mov_b32 s20, 8888
+150061d714500102	v_writelane_b32 v21, s20, 40
+06ff1780f4010000	s_add_u32 s23, s6, 500
+160061d717040102	v_writelane_b32 v22, s23, 2
+160061d76a000102	v_writelane_b32 v22, vcc_lo, 0
+160061d76b020102	v_writelane_b32 v22, vcc_hi, 1
+180060d716010102	v_readlane_b32 s24, v22, 0
+190060d716030102	v_readlane_b32 s25, v22, 1
+1a0060d716050102	v_readlane_b32 s26, v22, 2
+1a02307e	v_mov_b32 v24, s26
+81060a36	v_and_b32 v5, 1, v3
+1e00c2d4800a0202	[w64] v_cmp_eq_u32 s[30:31], 0, v5
+2000c1d49f060202	[w64] v_cmp_lt_u32 s[32:33], 31, v3
+2200c1d4bf060202	[w64] v_cmp_lt_u32 s[34:35], 63, v3
+a8040c4a	v_add_nc_u32 v6, 40, v2
+2400c1d406070202	[w64] v_cmp_lt_u32 s[36:37], v6, v3
+1e1084be	[w64] s_bcnt1_i32_b64 s4, s[30:31]
+0402147e	v_mov_b32 v10, s4
+201084be	[w64] s_bcnt1_i32_b64 s4, s[32:33]
+0402167e	v_mov_b32 v11, s4
+221084be	[w64] s_bcnt1_i32_b64 s4, s[34:35]
+0402187e	v_mov_b32 v12, s4
+241084be	[w64] s_bcnt1_i32_b64 s4, s[36:37]
+04021a7e	v_mov_b32 v13, s4
+04021c7e	v_mov_b32 v14, s4
+1e1484be	[w64] s_ff1_i32_b64 s4, s[30:31]
+04021e7e	v_mov_b32 v15, s4
+201484be	[w64] s_ff1_i32_b64 s4, s[32:33]
+0402207e	v_mov_b32 v16, s4
+221484be	[w64] s_ff1_i32_b64 s4, s[34:35]
+0402227e	v_mov_b32 v17, s4
+241484be	[w64] s_ff1_i32_b64 s4, s[36:37]
+0402247e	v_mov_b32 v18, s4
+130065d7800a0102	v_mbcnt_lo_u32_b32 v19, 0, 5
+130066d780260202	v_mbcnt_hi_u32_b32 v19, 0, v19
+140065d7c1000102	v_mbcnt_lo_u32_b32 v20, -1, 0
+140066d7c1280202	v_mbcnt_hi_u32_b32 v20, -1, v20
+150065d71e000102	v_mbcnt_lo_u32_b32 v21, s30, 0
+150066d71f2a0202	v_mbcnt_hi_u32_b32 v21, s31, v21
+160065d724000102	v_mbcnt_lo_u32_b32 v22, s36, 0
+160066d7252c0202	v_mbcnt_hi_u32_b32 v22, s37, v22
+170065d7200e0102	v_mbcnt_lo_u32_b32 v23, s32, 7
+2402307e	v_mov_b32 v24, s36
+2502327e	v_mov_b32 v25, s37
+0502347e	v_mov_b32 v26, s5
+228012bf	[w64] s_cmp_eq_u64 s[34:35], 0
+81800585	s_cselect_b32 s5, 1, 0
+0502387e	v_mov_b32 v28, s5
+208012bf	[w64] s_cmp_eq_u64 s[32:33], 0
+05023a7e	v_mov_b32 v29, s5
+242013bf	[w64] s_cmp_lg_u64 s[36:37], s[32:33]
+05023e7e	v_mov_b32 v31, s5
+2004febe	[w64] s_mov_b64 exec, s[32:33]
+200065d7c1000102	v_mbcnt_lo_u32_b32 v32, -1, 0
+200066d7c1400202	v_mbcnt_hi_u32_b32 v32, -1, v32
+7e1486be	[w64] s_ff1_i32_b64 s6, exec
+0640847d	[w64] v_cmp_eq_u32 vcc, s6, v32
+1e00c2d482040202	[w64] v_cmp_eq_u32 s[30:31], 2, v2
+6a1eea87	[w64] s_and_b64 vcc, vcc, s[30:31]
+ff14144a64000000	v_add_nc_u32 v10, 100, v10
+0514144a	v_add_nc_u32 v10, s5, v10
+02050e7e	v_readfirstlane_b32 s7, v2
+800386be	s_mov_b32 s6, 0
+0600124a	v_add_nc_u32 v9, s6, v0
+0905127e	v_readfirstlane_b32 s9, v9
+08090880	s_add_u32 s8, s8, s9
+06810680	s_add_u32 s6, s6, 1
+06070bbf	s_cmp_le_u32 s6, s7
+0802167e	v_mov_b32 v11, s8
+82041834	v_lshlrev_b32 v12, 2, v2
+bf06847d	[w64] v_cmp_eq_u32 vcc, 63, v3
+000034d80c0b0000	ds_write_b32 v12, v11
+81041a4a	v_add_nc_u32 v13, 1, v2
+831a1a36	v_and_b32 v13, 3, v13
+821a1a34	v_lshlrev_b32 v13, 2, v13
+0000d8d80d00000e	ds_read_b32 v14, v13
+001070e008040380	buffer_store_dword v4, v8, s[12:15], 0 offen
+80103c4a	v_add_nc_u32 v30, 0, v8
+ff103c4a00040000	v_add_nc_u32 v30, 1024, v8
+ff103c4a00080000	v_add_nc_u32 v30, 2048, v8
+ff103c4a000c0000	v_add_nc_u32 v30, 3072, v8
+ff103c4a00100000	v_add_nc_u32 v30, 4096, v8
+ff103c4a00140000	v_add_nc_u32 v30, 5120, v8
+ff103c4a00180000	v_add_nc_u32 v30, 6144, v8
+ff103c4a001c0000	v_add_nc_u32 v30, 7168, v8
+ff103c4a00200000	v_add_nc_u32 v30, 8192, v8
+ff103c4a00240000	v_add_nc_u32 v30, 9216, v8
+ff103c4a00280000	v_add_nc_u32 v30, 10240, v8
+ff103c4a002c0000	v_add_nc_u32 v30, 11264, v8
+ff103c4a00300000	v_add_nc_u32 v30, 12288, v8
+ff103c4a00340000	v_add_nc_u32 v30, 13312, v8
+ff103c4a00380000	v_add_nc_u32 v30, 14336, v8
+ff103c4a003c0000	v_add_nc_u32 v30, 15360, v8
+ff103c4a00400000	v_add_nc_u32 v30, 16384, v8
+ff103c4a00440000	v_add_nc_u32 v30, 17408, v8
+ff103c4a00480000	v_add_nc_u32 v30, 18432, v8
+ff103c4a004c0000	v_add_nc_u32 v30, 19456, v8
+ff103c4a00500000	v_add_nc_u32 v30, 20480, v8
+ff103c4a00540000	v_add_nc_u32 v30, 21504, v8
+001070e01e0a0380	buffer_store_dword v10, v30, s[12:15], 0 offen
+001070e01e0b0380	buffer_store_dword v11, v30, s[12:15], 0 offen
+001070e01e0c0380	buffer_store_dword v12, v30, s[12:15], 0 offen
+001070e01e0d0380	buffer_store_dword v13, v30, s[12:15], 0 offen
+001070e01e0e0380	buffer_store_dword v14, v30, s[12:15], 0 offen
+001070e01e0f0380	buffer_store_dword v15, v30, s[12:15], 0 offen
+001070e01e100380	buffer_store_dword v16, v30, s[12:15], 0 offen
+001070e01e110380	buffer_store_dword v17, v30, s[12:15], 0 offen
+001070e01e120380	buffer_store_dword v18, v30, s[12:15], 0 offen
+001070e01e140380	buffer_store_dword v20, v30, s[12:15], 0 offen
+001070e01e130380	buffer_store_dword v19, v30, s[12:15], 0 offen
+001070e01e150380	buffer_store_dword v21, v30, s[12:15], 0 offen
+001070e01e170380	buffer_store_dword v23, v30, s[12:15], 0 offen
+001070e01e180380	buffer_store_dword v24, v30, s[12:15], 0 offen
+001070e01e160380	buffer_store_dword v22, v30, s[12:15], 0 offen
+001070e01e190380	buffer_store_dword v25, v30, s[12:15], 0 offen
+001070e01e1a0380	buffer_store_dword v26, v30, s[12:15], 0 offen
+001070e01e1b0380	buffer_store_dword v27, v30, s[12:15], 0 offen
+001070e01e1c0380	buffer_store_dword v28, v30, s[12:15], 0 offen
+001070e01e1d0380	buffer_store_dword v29, v30, s[12:15], 0 offen
+001070e01e1f0380	buffer_store_dword v31, v30, s[12:15], 0 offen
+001070e01e210380	buffer_store_dword v33, v30, s[12:15], 0 offen
+170001d580026100	[w64] v_cndmask_b32_e64 v23, 0, 1, s[24:25]
+1b0001d587127900	[w64] v_cndmask_b32_e64 v27, 7, 9, s[30:31]
+80084202	[w64] v_cndmask_b32_e32 v33, 0, v4, vcc
+25083436	v_and_b32 v26, s37, v4
+0502327e	v_mov_b32 v25, s5
+2000c1d4bf060202	[w64] v_cmp_lt_u32 s[32:33], 63, v3
+8302447e	v_mov_b32 v34, 3
+2600c2d4800a0202	[w64] v_cmp_eq_u32 s[38:39], 0, v5
+220065d7c1000102	v_mbcnt_lo_u32_b32 v34, -1, 0
+261084be	[w64] s_bcnt1_i32_b64 s4, s[38:39]
+0402467e	v_mov_b32 v35, s4
+261484be	[w64] s_ff1_i32_b64 s4, s[38:39]
+0402487e	v_mov_b32 v36, s4
+83060e36	v_and_b32 v7, 3, v3
+07050e4a	v_add_nc_u32 v7, v7, v2
+94021e7e	v_mov_b32 v15, 20
+07050a7e	v_readfirstlane_b32 s5, v7
+050e847d	[w64] v_cmp_eq_u32 vcc, s5, v7
+051e1e4a	v_add_nc_u32 v15, s5, v15
+001070e01e220380	buffer_store_dword v34, v30, s[12:15], 0 offen
+001070e01e230380	buffer_store_dword v35, v30, s[12:15], 0 offen
+001070e01e240380	buffer_store_dword v36, v30, s[12:15], 0 offen
+2014acbe	[w64] s_ff1_i32_b64 s44, s[32:33]
+050060d704590002	v_readlane_b32 s5, v4, s44
+6a24acbe	[w64] s_and_saveexec_b64 s[44:45], vcc
+7e2cfe89	[w64] s_xor_b64 exec, exec, s[44:45]
+ff103c4a00580000	v_add_nc_u32 v30, 22528, v8
+ff103c4a005c0000	v_add_nc_u32 v30, 23552, v8
+ff103c4a00600000	v_add_nc_u32 v30, 24576, v8
+e003d4d80400000a	ds_swizzle_b32 v10, v4 offset:0x3e0
+a000d4d80400000b	ds_swizzle_b32 v11, v4 offset:0xa0
+1f04d4d80400000c	ds_swizzle_b32 v12, v4 offset:0x41f
+1b80d4d80400000d	ds_swizzle_b32 v13, v4 offset:0x801b
+60c0d4d80400000e	ds_swizzle_b32 v14, v4 offset:0xc060
+60c4d4d80400000f	ds_swizzle_b32 v15, v4 offset:0xc460
+00e0d4d804000010	ds_swizzle_b32 v16, v4 offset:0xe000
+fa02227e04b100ff	v_mov_b32_dpp v17, v4 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+fa02247e041309ff	v_mov_b32_dpp v18, v4 row_shr:3 row_mask:0xf bank_mask:0xf bound_ctrl:1
+9f060a4c	v_sub_nc_u32 v5, 31, v3
+0000ccda05040013	ds_bpermute_b32 v19, v5, v4
+a0060c4a	v_add_nc_u32 v6, 32, v3
+820c0c34	v_lshlrev_b32 v6, 2, v6
+0000ccda06040014	ds_bpermute_b32 v20, v6, v4
+87022a7e	v_mov_b32 v21, 7
+87022c7e	v_mov_b32 v22, 7
+810e8a7d	[w64] v_cmp_ne_u32 vcc, 1, v7
+1f04d4d804000015	ds_swizzle_b32 v21, v4 offset:0x41f
+0000ccda05040016	ds_bpermute_b32 v22, v5, v4
+0003507e	v_mov_b32 v40, v0
+000069d5ff500202b979379e	v_mul_lo_u32 v0, 0x9e3779b9, v40
+8702167e	v_mov_b32 v11, 7
+8350827d	[w64] v_cmp_lt_u32 vcc, 3, v40
+0303167e	v_mov_b32 v11, v3
+0702147e	v_mov_b32 v10, s7
+2803007e	v_mov_b32 v0, v40
+0203147e	v_mov_b32 v10, v2
+0403147e	v_mov_b32 v10, v4
+0503167e	v_mov_b32 v11, v5
+04030c7e	v_mov_b32 v6, v4
+800e8a7d	[w64] v_cmp_ne_u32 vcc, 0, v7
+800a0a02	[w64] v_cndmask_b32_e32 v5, 0, v5, vcc
+060b0c4a	v_add_nc_u32 v6, v6, v5
+060060d7063f0102	v_readlane_b32 s6, v6, 31
+800394be	s_mov_b32 s20, 0
+c10395be	s_mov_b32 s21, -1
+050001d5800c5000	[w64] v_cndmask_b32_e64 v5, 0, s6, s[20:21]
+090066d7c1120202	v_mbcnt_hi_u32_b32 v9, -1, v9
+bf12847d	[w64] v_cmp_eq_u32 vcc, 63, v9
+000034d80c060000	ds_write_b32 v12, v6
+06070abf	s_cmp_lt_u32 s6, s7
+090084bf	s_cbranch_scc0 9
+06021a7e	v_mov_b32 v13, s6
+0e05127e	v_readfirstlane_b32 s9, v14
+080c144a	v_add_nc_u32 v10, s8, v6
+87060a36	v_and_b32 v5, 7, v3
+84020c7e	v_mov_b32 v6, 4
+00008cd80806000a	ds_inc_rtn_u32 v10, v8, v6
+0000d8d80800000b	ds_read_b32 v11, v8
+000090d80806000c	ds_dec_rtn_u32 v12, v8, v6
+0000d8d80800000d	ds_read_b32 v13, v8
+000088d80806000e	ds_rsub_rtn_u32 v14, v8, v6
+0000d8d80800000f	ds_read_b32 v15, v8
+85020e7e	v_mov_b32 v7, 5
+0000b0d808070610	ds_mskor_rtn_b32 v16, v8, v7, v6
+0000d8d808000011	ds_read_b32 v17, v8
+ff020e7e4d000000	v_mov_b32 v7, 77
+0000c0d808060712	ds_cmpst_rtn_b32 v18, v8, v6, v7
+0000d8d808000013	ds_read_b32 v19, v8
+82040e34	v_lshlrev_b32 v7, 2, v2
+ff000a4ae8030000	v_add_nc_u32 v5, 1000, v0
+0000c0d80706050a	ds_cmpst_rtn_b32 v10, v7, v6, v5
+0000d8d80700000b	ds_read_b32 v11, v7
+1e00d4d806000005	ds_swizzle_b32 v5, v6 offset:30
+81060e36	v_and_b32 v7, 1, v3
+3c00d4d806000005	ds_swizzle_b32 v5, v6 offset:60
+82060e36	v_and_b32 v7, 2, v3
+7800d4d806000005	ds_swizzle_b32 v5, v6 offset:120
+84060e36	v_and_b32 v7, 4, v3
+f000d4d806000005	ds_swizzle_b32 v5, v6 offset:240
+88060e36	v_and_b32 v7, 8, v3
+e001d4d806000005	ds_swizzle_b32 v5, v6 offset:480
+90060e36	v_and_b32 v7, 16, v3
+ff103c4a00640000	v_add_nc_u32 v30, 25600, v8
+ff103c4a00680000	v_add_nc_u32 v30, 26624, v8
+ff103c4a006c0000	v_add_nc_u32 v30, 27648, v8
+ff103c4a00700000	v_add_nc_u32 v30, 28672, v8
+ff103c4a00740000	v_add_nc_u32 v30, 29696, v8
+ff103c4a00780000	v_add_nc_u32 v30, 30720, v8
+ff103c4a007c0000	v_add_nc_u32 v30, 31744, v8
+ff103c4a00800000	v_add_nc_u32 v30, 32768, v8
+ff103c4a00840000	v_add_nc_u32 v30, 33792, v8
+ff103c4a00880000	v_add_nc_u32 v30, 34816, v8
+ff103c4a008c0000	v_add_nc_u32 v30, 35840, v8
+ff103c4a00900000	v_add_nc_u32 v30, 36864, v8
+ff103c4a00940000	v_add_nc_u32 v30, 37888, v8
+ff103c4a00980000	v_add_nc_u32 v30, 38912, v8
+ff103c4a009c0000	v_add_nc_u32 v30, 39936, v8
+ff103c4a00a00000	v_add_nc_u32 v30, 40960, v8
+ff103c4a00a40000	v_add_nc_u32 v30, 41984, v8
+ff103c4a00a80000	v_add_nc_u32 v30, 43008, v8
+ff103c4a00ac0000	v_add_nc_u32 v30, 44032, v8
+ff103c4a00b00000	v_add_nc_u32 v30, 45056, v8
+ff103c4a00b40000	v_add_nc_u32 v30, 46080, v8
+ff103c4a00b80000	v_add_nc_u32 v30, 47104, v8
+ff103c4a00bc0000	v_add_nc_u32 v30, 48128, v8
+001070e01e1e0380	buffer_store_dword v30, v30, s[12:15], 0 offen
+001070e01e200380	buffer_store_dword v32, v30, s[12:15], 0 offen
+001070e01e250380	buffer_store_dword v37, v30, s[12:15], 0 offen
+001070e01e260380	buffer_store_dword v38, v30, s[12:15], 0 offen
+001070e01e270380	buffer_store_dword v39, v30, s[12:15], 0 offen
+001070e01e050380	buffer_store_dword v5, v30, s[12:15], 0 offen
+001070e01e060380	buffer_store_dword v6, v30, s[12:15], 0 offen
+001070e01e070380	buffer_store_dword v7, v30, s[12:15], 0 offen
+050001d5800a5200	[w64] v_cndmask_b32_e64 v5, 0, v5, s[20:21]
+ff0394beaaaaaaaa	s_mov_b32 s20, 0xaaaaaaaa
+ff0395beaaaaaaaa	s_mov_b32 s21, 0xaaaaaaaa
+ff0394becccccccc	s_mov_b32 s20, 0xcccccccc
+ff0395becccccccc	s_mov_b32 s21, 0xcccccccc
+ff0394bef0f0f0f0	s_mov_b32 s20, 0xf0f0f0f0
+ff0395bef0f0f0f0	s_mov_b32 s21, 0xf0f0f0f0
+ff0394be00ff00ff	s_mov_b32 s20, 0xff00ff00
+ff0395be00ff00ff	s_mov_b32 s21, 0xff00ff00
+ff0394be0000ffff	s_mov_b32 s20, 0xffff0000
+ff0395be0000ffff	s_mov_b32 s21, 0xffff0000
+000034d807060000	ds_write_b32 v7, v6
+0103087e	v_mov_b32 v4, v1

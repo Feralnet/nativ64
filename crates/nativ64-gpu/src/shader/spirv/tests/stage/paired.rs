@@ -198,3 +198,426 @@ fn paired_form_refuses_what_it_cannot_run() {
     assert!(e.1.contains("host subgroups of 32"), "{}", e.1);
     assert!(!s.paired);
 }
+
+/// Waves of the lane operation programs: group 256, so four of them.
+const LANES: u32 = 256;
+
+/// `body` over `v2` (the wave), `v3` (the console lane) and `v4` (1000 + the thread id), then
+/// `results` stored one after the other: result `r` of lane `n` at word `r * LANES + n`.
+fn lane_program(body: &[&str], results: &[&str]) -> ParsedShader {
+    let mut lines: Vec<String> = CS_BUFFER.iter().map(|l| l.to_string()).collect();
+    lines.extend(
+        [
+            "v_lshrrev_b32 v2, 6, v0",
+            "v_and_b32 v3, 63, v0",
+            "v_add_nc_u32 v4, 1000, v0",
+            "[w64] s_mov_b64 s[40:41], exec",
+        ]
+        .map(String::from),
+    );
+    lines.extend(body.iter().map(|l| l.to_string()));
+    lines.push("v_lshlrev_b32 v8, 2, v0".into());
+    for (r, reg) in results.iter().enumerate() {
+        lines.push(format!("v_add_nc_u32 v30, {}, v8", r as u32 * LANES * 4));
+        lines.push(format!("buffer_store_dword {reg}, v30, s[12:15], 0 offen"));
+    }
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let mut c = CsSpec::new(4 << 1, [LANES, 1, 1]);
+    c.lds = 1024;
+    cs_blob(&lines, &c)
+}
+
+/// The translation by the stage gate with `Host::paired_waves`: the other paths refuse the
+/// program (it stores from several waves), so it comes out paired.
+fn gated(p: &ParsedShader) -> Translated {
+    let (f, mut s) = built(p);
+    io::prepare_stage_wave(&f, &mut s, 32, p.record().unwrap(), true)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(s.paired, "another path took the program");
+    let host = crate::shader::spirv::Host {
+        paired_waves: true,
+        ..Default::default()
+    };
+    let io = io::stage_io(p, &[], None).unwrap();
+    let t = crate::shader::spirv::translate_io(&f, &s, &io, host).unwrap();
+    validate(&t.words);
+    t
+}
+
+/// Runs the program and checks every result of every console lane against `want(wave,
+/// lane)`, computed here from the console's rules.
+fn check(body: &[&str], results: &[&str], want: impl Fn(u32, u32) -> Vec<u32>) {
+    let t = gated(&lane_program(body, results));
+    let Some(g) = device() else { return };
+    if !g
+        .subgroups
+        .can_require(ash::vk::ShaderStageFlags::COMPUTE, 32)
+        || g.subgroups.full_size(32).is_err()
+    {
+        println!("skipped: this device cannot require full compute subgroups of 32");
+        return;
+    }
+    let _lock = super::super::GPU_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let words = results.len() * LANES as usize;
+    let out = g
+        .run_stage_full(&t.words, [1, 1, 1], t.full_subgroups, words)
+        .unwrap();
+    for n in 0..LANES {
+        let want = want(n / 64, n % 64);
+        assert_eq!(want.len(), results.len());
+        for (r, &w) in want.iter().enumerate() {
+            let got = out[r * LANES as usize + n as usize];
+            assert_eq!(
+                got,
+                w,
+                "result {r} ({}) wave {} lane {}",
+                results[r],
+                n / 64,
+                n % 64
+            );
+        }
+    }
+}
+
+/// `v_readlane` of both halves, `v_readfirstlane` under each shape of EXEC, `v_writelane`
+/// and spill slots holding a number and a lane mask.
+#[test]
+fn paired_lane_reads_and_writes_on_a_device() {
+    let body = [
+        "v_readlane_b32 s5, v4, 0",
+        "v_mov_b32 v10, s5",
+        "v_readlane_b32 s5, v4, 31",
+        "v_mov_b32 v11, s5",
+        "v_readlane_b32 s5, v4, 32",
+        "v_mov_b32 v12, s5",
+        "v_readlane_b32 s5, v4, 63",
+        "v_mov_b32 v13, s5",
+        // a lane each wave names differently: 7, 28, 49, 70 & 63
+        "v_readfirstlane_b32 s6, v2",
+        "s_mul_i32 s7, s6, 21",
+        "s_add_u32 s7, s7, 7",
+        "v_readlane_b32 s5, v4, s7",
+        "v_mov_b32 v14, s5",
+        "v_readfirstlane_b32 s5, v4",
+        "v_mov_b32 v15, s5",
+        // only the upper half runs
+        "[w64] v_cmp_lt_u32 vcc, 31, v3",
+        "[w64] s_and_saveexec_b64 s[10:11], vcc",
+        "v_readfirstlane_b32 s5, v4",
+        "[w64] s_mov_b64 exec, s[10:11]",
+        "v_mov_b32 v16, s5",
+        // lanes 41 up
+        "[w64] v_cmp_lt_u32 vcc, 40, v3",
+        "[w64] s_and_saveexec_b64 s[10:11], vcc",
+        "v_readfirstlane_b32 s5, v4",
+        // `v_readlane` reads the lane whatever EXEC holds
+        "v_readlane_b32 s9, v4, 3",
+        "[w64] s_mov_b64 exec, s[10:11]",
+        "v_mov_b32 v17, s5",
+        "v_mov_b32 v18, s9",
+        // no lane runs: lane 0
+        "[w64] v_cmp_lt_u32 vcc, 63, v3",
+        "[w64] s_and_saveexec_b64 s[10:11], vcc",
+        "v_readfirstlane_b32 s5, v4",
+        "s_mov_b32 s22, 9999",
+        "v_writelane_b32 v19, s22, 63",
+        "[w64] s_mov_b64 exec, s[10:11]",
+        "v_mov_b32 v20, s5",
+        "v_mov_b32 v21, v4",
+        "s_mov_b32 s20, 7777",
+        "v_writelane_b32 v21, s20, 5",
+        "s_mov_b32 s20, 8888",
+        "v_writelane_b32 v21, s20, 40",
+        // a spilled number and a spilled lane mask
+        "s_add_u32 s23, s6, 500",
+        "v_writelane_b32 v22, s23, 2",
+        "[w64] v_cmp_lt_u32 vcc, 31, v3",
+        "v_writelane_b32 v22, vcc_lo, 0",
+        "v_writelane_b32 v22, vcc_hi, 1",
+        "[w64] v_cmp_lt_u32 vcc, 63, v3",
+        "v_readlane_b32 s24, v22, 0",
+        "v_readlane_b32 s25, v22, 1",
+        "v_readlane_b32 s26, v22, 2",
+        "[w64] v_cndmask_b32_e64 v23, 0, 1, s[24:25]",
+        "v_mov_b32 v24, s26",
+        // the lane `s_ff1` finds: 32, and 63 after an empty mask
+        "[w64] v_cmp_lt_u32 s[32:33], 31, v3",
+        "[w64] s_ff1_i32_b64 s44, s[32:33]",
+        "v_readlane_b32 s5, v4, s44",
+        "v_mov_b32 v25, s5",
+        "[w64] v_cmp_lt_u32 s[32:33], 63, v3",
+        "[w64] s_ff1_i32_b64 s44, s[32:33]",
+        "v_readlane_b32 s5, v4, s44",
+        "v_mov_b32 v26, s5",
+    ];
+    let results = [
+        "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v20", "v19", "v21", "v23",
+        "v24", "v25", "v26",
+    ];
+    check(&body, &results, |w, l| {
+        let v4 = |lane: u32| 1000 + 64 * w + lane;
+        vec![
+            v4(0),
+            v4(31),
+            v4(32),
+            v4(63),
+            v4((21 * w + 7) & 63),
+            v4(0),
+            v4(32),
+            v4(41),
+            v4(3),
+            v4(0),
+            if l == 63 { 9999 } else { 0 },
+            match l {
+                5 => 7777,
+                40 => 8888,
+                _ => v4(l),
+            },
+            u32::from(l > 31),
+            500 + w,
+            v4(32),
+            v4(63),
+        ]
+    });
+}
+
+/// `v_mbcnt`, `s_bcnt1` and `s_ff1` on the two mask words, masks read as data, votes on
+/// masks and `WaveIsFirstLane`.
+#[test]
+fn paired_mask_counts_on_a_device() {
+    let body = [
+        // s[30:31]: the even lanes; s[32:33]: the upper half; s[34:35]: none; s[36:37]:
+        // lanes past 40 + wave
+        "v_and_b32 v5, 1, v3",
+        "[w64] v_cmp_eq_u32 s[30:31], 0, v5",
+        "[w64] v_cmp_lt_u32 s[32:33], 31, v3",
+        "[w64] v_cmp_lt_u32 s[34:35], 63, v3",
+        "v_add_nc_u32 v6, 40, v2",
+        "[w64] v_cmp_lt_u32 s[36:37], v6, v3",
+        "[w64] s_bcnt1_i32_b64 s4, s[30:31]",
+        "v_mov_b32 v10, s4",
+        "[w64] s_bcnt1_i32_b64 s4, s[32:33]",
+        "v_mov_b32 v11, s4",
+        "[w64] s_bcnt1_i32_b64 s4, s[34:35]",
+        "v_mov_b32 v12, s4",
+        "[w64] s_bcnt1_i32_b64 s4, s[36:37]",
+        "v_mov_b32 v13, s4",
+        "[w64] s_bcnt1_i32_b64 s4, exec",
+        "v_mov_b32 v14, s4",
+        "[w64] s_ff1_i32_b64 s4, s[30:31]",
+        "v_mov_b32 v15, s4",
+        "[w64] s_ff1_i32_b64 s4, s[32:33]",
+        "v_mov_b32 v16, s4",
+        "[w64] s_ff1_i32_b64 s4, s[34:35]",
+        "v_mov_b32 v17, s4",
+        "[w64] s_ff1_i32_b64 s4, s[36:37]",
+        "v_mov_b32 v18, s4",
+        // mbcnt over 0, -1, the even lanes and the lanes past 40 + wave
+        "v_mbcnt_lo_u32_b32 v19, 0, 5",
+        "v_mbcnt_hi_u32_b32 v19, 0, v19",
+        "v_mbcnt_lo_u32_b32 v20, -1, 0",
+        "v_mbcnt_hi_u32_b32 v20, -1, v20",
+        "v_mbcnt_lo_u32_b32 v21, s30, 0",
+        "v_mbcnt_hi_u32_b32 v21, s31, v21",
+        "v_mbcnt_lo_u32_b32 v22, s36, 0",
+        "v_mbcnt_hi_u32_b32 v22, s37, v22",
+        "v_mbcnt_lo_u32_b32 v23, s32, 7",
+        // the mask words as data
+        "v_mov_b32 v24, s36",
+        "v_mov_b32 v25, s37",
+        "v_and_b32 v26, s37, v4",
+        "[w64] v_cndmask_b32_e64 v27, 7, 9, s[30:31]",
+        // votes
+        "[w64] s_cmp_eq_u64 s[34:35], 0",
+        "s_cselect_b32 s5, 1, 0",
+        "v_mov_b32 v28, s5",
+        "[w64] s_cmp_eq_u64 s[32:33], 0",
+        "s_cselect_b32 s5, 1, 0",
+        "v_mov_b32 v29, s5",
+        "[w64] s_cmp_lg_u64 s[36:37], s[32:33]",
+        "s_cselect_b32 s5, 1, 0",
+        "v_mov_b32 v31, s5",
+        // the first lane EXEC lets run, of the upper half
+        "[w64] s_mov_b64 exec, s[32:33]",
+        "v_mbcnt_lo_u32_b32 v32, -1, 0",
+        "v_mbcnt_hi_u32_b32 v32, -1, v32",
+        "[w64] s_ff1_i32_b64 s6, exec",
+        "[w64] v_cmp_eq_u32 vcc, s6, v32",
+        "[w64] v_cndmask_b32_e32 v33, 0, v4, vcc",
+        "[w64] s_mov_b64 exec, s[40:41]",
+        // a compare and a rank under the upper half: the other lanes are out of the mask
+        // and keep their VGPR
+        "v_mov_b32 v34, 3",
+        "[w64] s_mov_b64 exec, s[32:33]",
+        "[w64] v_cmp_eq_u32 s[38:39], 0, v5",
+        "v_mbcnt_lo_u32_b32 v34, -1, 0",
+        "[w64] s_mov_b64 exec, s[40:41]",
+        "[w64] s_bcnt1_i32_b64 s4, s[38:39]",
+        "v_mov_b32 v35, s4",
+        "[w64] s_ff1_i32_b64 s4, s[38:39]",
+        "v_mov_b32 v36, s4",
+    ];
+    let results = [
+        "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22",
+        "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v31", "v33", "v34", "v35", "v36",
+    ];
+    check(&body, &results, |w, l| {
+        let below = |mask: u64| (mask & ((1u64 << l) - 1)).count_ones();
+        let even = 0x5555_5555_5555_5555u64;
+        let past = !0u64 << (41 + w);
+        let low =
+            |a: u32, mask: u64| a + (mask & u64::from(u32::MAX) & ((1u64 << l) - 1)).count_ones();
+        vec![
+            32,
+            32,
+            0,
+            23 - w,
+            64,
+            0,
+            32,
+            u32::MAX,
+            41 + w,
+            5,
+            l,
+            below(even),
+            below(past),
+            // the low word of the upper half is zero
+            low(7, !0u64 << 32),
+            past as u32,
+            (past >> 32) as u32,
+            (past >> 32) as u32 & (1000 + 64 * w + l),
+            if l % 2 == 0 { 9 } else { 7 },
+            1,
+            0,
+            1,
+            if l == 32 { 1000 + 64 * w + l } else { 0 },
+            if l >= 32 { 32 } else { 3 },
+            16,
+            32,
+        ]
+    });
+}
+
+/// Lane branches as wave branches with per-half EXEC, a scalar loop each wave runs a
+/// different number of times with a `v_readfirstlane` inside, then an LDS exchange between
+/// the waves across a barrier.
+#[test]
+fn paired_wave_branches_and_loops_on_a_device() {
+    let body = [
+        "v_mov_b32 v10, 0",
+        // the upper half of wave 2 only: the other waves skip the region
+        "[w64] v_cmp_eq_u32 s[30:31], 2, v2",
+        "[w64] v_cmp_lt_u32 vcc, 31, v3",
+        "[w64] s_and_b64 vcc, vcc, s[30:31]",
+        "[w64] s_and_saveexec_b64 s[10:11], vcc",
+        "[w64] s_cbranch_execz 4",
+        "v_readfirstlane_b32 s5, v4",
+        "v_add_nc_u32 v10, 100, v10",
+        "v_add_nc_u32 v10, s5, v10",
+        "[w64] s_mov_b64 exec, s[10:11]",
+        // wave w adds 64 w + i for i in 0 ..= w, read from its first lane
+        "v_readfirstlane_b32 s7, v2",
+        "s_mov_b32 s6, 0",
+        "s_mov_b32 s8, 0",
+        "v_add_nc_u32 v9, s6, v0",
+        "v_readfirstlane_b32 s9, v9",
+        "s_add_u32 s8, s8, s9",
+        "s_add_u32 s6, s6, 1",
+        "s_cmp_le_u32 s6, s7",
+        "s_cbranch_scc1 -6",
+        "v_mov_b32 v11, s8",
+        // lane 63 leaves the total for its wave, every lane reads the next wave's
+        "v_lshlrev_b32 v12, 2, v2",
+        "[w64] v_cmp_eq_u32 vcc, 63, v3",
+        "[w64] s_and_saveexec_b64 s[10:11], vcc",
+        "ds_write_b32 v12, v11",
+        "[w64] s_mov_b64 exec, s[10:11]",
+        "s_barrier",
+        "v_add_nc_u32 v13, 1, v2",
+        "v_and_b32 v13, 3, v13",
+        "v_lshlrev_b32 v13, 2, v13",
+        "ds_read_b32 v14, v13",
+        // a waterfall: once for each value of `v7`, the lanes that hold it add it
+        "v_and_b32 v7, 3, v3",
+        "v_add_nc_u32 v7, v7, v2",
+        "v_mov_b32 v15, 20",
+        "v_readfirstlane_b32 s5, v7",
+        "[w64] v_cmp_eq_u32 vcc, s5, v7",
+        "[w64] s_and_saveexec_b64 s[44:45], vcc",
+        "v_add_nc_u32 v15, s5, v15",
+        "[w64] s_xor_b64 exec, exec, s[44:45]",
+        "[w64] s_cbranch_execnz -6",
+        "[w64] s_mov_b64 exec, s[40:41]",
+    ];
+    check(&body, &["v10", "v11", "v14", "v15"], |w, l| {
+        let total = |w: u32| (0..=w).map(|i| 64 * w + i).sum::<u32>();
+        vec![
+            // the first lane of the region is lane 32
+            if w == 2 && l >= 32 {
+                100 + 1000 + 64 * w + 32
+            } else {
+                0
+            },
+            total(w),
+            total((w + 1) % 4),
+            20 + (l & 3) + w,
+        ]
+    });
+}
+
+/// The paired form is tried only where every other path refuses.
+#[test]
+fn paired_form_comes_after_the_other_paths() {
+    // one wave of 64: the cooperative path takes it
+    let mut lines = CS_BUFFER.to_vec();
+    lines.extend([
+        "v_readfirstlane_b32 s5, v0",
+        "v_mov_b32 v4, s5",
+        "v_lshlrev_b32 v8, 2, v0",
+        "buffer_store_dword v4, v8, s[12:15], 0 offen",
+    ]);
+    let p = cs_blob(&lines, &CsSpec::new(4 << 1, [64, 1, 1]));
+    let (f, mut s) = built(&p);
+    io::prepare_stage_wave(&f, &mut s, 32, p.record().unwrap(), true).unwrap();
+    assert!(!s.paired);
+}
+
+/// A rank in a mask that 32-lane subgroups refuse keeps the native wave64 path where the
+/// device can require 64: it is paired only where it cannot.
+#[test]
+fn paired_leaves_a_mask_rank_to_native_wave64() {
+    let mut lines = CS_BUFFER.to_vec();
+    lines.extend([
+        "s_mov_b32 s0, 0",
+        "[w64] v_cmp_lt_u32 vcc, 3, v0",
+        "[w64] s_and_saveexec_b64 s[2:3], vcc",
+        "s_cbranch_execz 8",
+        "[w64] s_mov_b64 s[18:19], exec",
+        "[w64] v_mbcnt_lo_u32_b32 v1, s18, s0",
+        "[w64] v_mbcnt_hi_u32_b32 v1, s19, v1",
+        "s_add_u32 s0, s0, 1",
+        "s_cmp_lt_u32 s0, 4",
+        "s_cbranch_scc1 -8",
+        "[w64] s_mov_b64 exec, s[2:3]",
+        "v_mov_b32 v4, v1",
+        "v_lshlrev_b32 v8, 2, v0",
+        "buffer_store_dword v4, v8, s[12:15], 0 offen",
+    ]);
+    let p = cs_blob(&lines, &CsSpec::new(4 << 1, [128, 1, 1]));
+    let at = |size, full_waves_64| {
+        let host = crate::shader::spirv::Host {
+            paired_waves: true,
+            full_waves_64,
+            ..Default::default()
+        };
+        io::translate_stage_on(&p, &[], None, size, host).map_err(|e| e.to_string())
+    };
+    let Err(e) = at(32, true) else {
+        panic!("left to the retry on 64");
+    };
+    assert!(e.contains("a wave64 program with a rank in a mask"), "{e}");
+    assert_eq!(at(64, true).unwrap().full_subgroups, 64);
+    assert_eq!(at(32, false).unwrap().full_subgroups, 32);
+}
