@@ -83,6 +83,10 @@ impl Tr<'_> {
         {
             // A permutation of physical workgroup invocations: every logical wave is a
             // full subgroup, with logical thread IDs derived from exactly the same index.
+            if self.s.paired {
+                // the built-ins below need it, whether or not an instruction crosses lanes
+                self.g.m.capability(spirv::Capability::GroupNonUniform);
+            }
             let tu = self.g.t_u32();
             let var = match self.subgroup_number {
                 Some(v) => v,

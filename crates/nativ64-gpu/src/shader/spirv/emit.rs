@@ -839,6 +839,8 @@ struct Tr<'a> {
     /// The variable keeping each value a whole-wave section reduces (`LaneUse::WaveOut`), as
     /// its definition left it: the section may reuse the register afterwards.
     leaves: HashMap<Val, u32>,
+    /// `Structured::paired`: the leaves of console lane `n + 32`.
+    leaves_high: HashMap<Val, u32>,
     /// By mask value: the ballot count taken where it is made, for `LaneUse::EarlyCount`.
     early_counts: HashMap<Val, u32>,
     /// The workgroup arrays of `wave_first_lane`, one dword per console wave of the group:
@@ -1192,6 +1194,15 @@ fn build_once<'a>(
             });
         }
     }
+    let mut leaves_high: HashMap<Val, u32> = HashMap::default();
+    if s.paired {
+        for &leaf in leaves.keys() {
+            let v = g.m.global_var(pu, StorageClass::Private, Some(zero));
+            g.m.name(v, &format!("leaf_{}_hi", leaf.0));
+            iface.push(v);
+            leaves_high.insert(leaf, v);
+        }
+    }
     let mut early_counts: HashMap<Val, u32> = HashMap::default();
     for i in f.blocks.iter().flat_map(|b| &b.insts) {
         if s.masks.lanes.get(&i.instr.at) != Some(&LaneUse::EarlyCount) {
@@ -1235,6 +1246,7 @@ fn build_once<'a>(
         slots,
         slots_high,
         leaves,
+        leaves_high,
         early_counts,
         exchange_vars: None,
         mask_exchange: None,
@@ -1491,7 +1503,10 @@ impl Tr<'_> {
             let count = self.wave_count(bit);
             self.g.store(keep, count);
         }
-        if let Some(&keep) = self.leaves.get(&val) {
+        let high = (self.half == 1)
+            .then(|| self.leaves_high.get(&val))
+            .flatten();
+        if let Some(&keep) = high.or_else(|| self.leaves.get(&val)) {
             let x = if mask {
                 let (one, zero) = (self.g.k(1), self.g.k(0));
                 self.g.select(x, one, zero)
@@ -1759,6 +1774,12 @@ impl Tr<'_> {
                 }
                 // every invocation that reached the section takes part: EXEC is all ones
                 Some(LaneUse::WaveOut { op, scan, leaf }) => {
+                    if self.s.paired {
+                        let r = self.paired_reduce(op, scan, leaf);
+                        let (reg, val) = i.dsts[0];
+                        self.write(reg, val, Opd::V(r))?;
+                        continue;
+                    }
                     let tu = self.g.t_u32();
                     let x = self.g.load(tu, self.leaves[&leaf]);
                     let ordered = self.s.ordered_reductions.get(&i.instr.at).cloned();
@@ -1834,7 +1855,7 @@ impl Tr<'_> {
                     return bad("a quad operation on something that is not a dword");
                 };
                 let value = if i.instr.name() == "ds_swizzle_b32" {
-                    let active = self.exec_pred(b, k, i)?;
+                    let active = self.exec_pred_as(b, k, i, self.s.paired)?;
                     self.ds_swizzle(x, i.instr.mem.offset as u16, active, self.s.cooperative)?
                 } else {
                     if self.s.cooperative {
@@ -1861,7 +1882,7 @@ impl Tr<'_> {
                     let Some(x) = dword(&srcs, 0) else {
                         return bad("a DS swizzle of something that is not a dword");
                     };
-                    let active = self.exec_pred(b, k, i)?;
+                    let active = self.exec_pred_as(b, k, i, self.s.paired)?;
                     wave = Wave::Result(Opd::V(self.ds_swizzle(
                         x,
                         offset,
@@ -2086,6 +2107,28 @@ impl Tr<'_> {
                     let tb = self.g.t_bool();
                     let is = self.g.op(Op::IEqual, tb, &[me, first]);
                     wave = Wave::Result(Opd::B(self.g.band(is, bit)));
+                }
+                Some(LaneUse::Gather) if self.s.paired => {
+                    // GFX10: a wave64 `ds_bpermute` stays in its 32-lane half
+                    let (Some(addr), Some(x)) = (dword(&srcs, 0), dword(&srcs, 1)) else {
+                        return bad("a lane gather of something that is not a dword");
+                    };
+                    let (off, two, mask) = (
+                        self.g.k(i.instr.mem.offset as u32),
+                        self.g.k(2),
+                        self.g.k(31),
+                    );
+                    let target = self.g.ibin(IBin::Add, addr, off);
+                    let target = self.g.ibin(IBin::Shr, target, two);
+                    let target = self.g.ibin(IBin::And, target, mask);
+                    let x = match self.exec_pred_as(b, k, i, true)? {
+                        Some(on) => {
+                            let zero = self.g.k(0);
+                            self.g.select(on, x, zero)
+                        }
+                        None => x,
+                    };
+                    wave = Wave::Result(Opd::V(self.g.shuffle(x, target)));
                 }
                 Some(LaneUse::Gather) => {
                     let Some(me) = self.lane_index(i.instr.wave32)? else {
@@ -2572,6 +2615,33 @@ impl Tr<'_> {
         }
         let upper = self.g.select(any[1], value[1], value[0]);
         Ok(self.g.select(any[0], value[0], upper))
+    }
+
+    /// The value of console lane `n + 32 * half` in the reduction or scan of the leaf over
+    /// both halves of the wave: the upper half continues from the total of the lower one.
+    fn paired_reduce(&mut self, op: WaveOp, scan: Scan, leaf: Val) -> u32 {
+        let tu = self.g.t_u32();
+        let low = self.g.load(tu, self.leaves[&leaf]);
+        let high = self.g.load(tu, self.leaves_high[&leaf]);
+        if scan != Scan::Reduce && self.half == 0 {
+            return self.g.group_op(op, scan, low);
+        }
+        let low = self.g.group_op(op, Scan::Reduce, low);
+        let high = self.g.group_op(op, scan, high);
+        let op = match op {
+            WaveOp::IAdd => IBin::Add,
+            WaveOp::UMin => IBin::UMin,
+            WaveOp::UMax => IBin::UMax,
+            WaveOp::SMin => IBin::SMin,
+            WaveOp::SMax => IBin::SMax,
+            WaveOp::And => IBin::And,
+            WaveOp::Or => IBin::Or,
+            WaveOp::Xor => IBin::Xor,
+            WaveOp::FAdd | WaveOp::FAdd16 | WaveOp::FMin | WaveOp::FMax => {
+                unreachable!("the paired gate refuses float reductions")
+            }
+        };
+        self.g.ibin(op, low, high)
     }
 
     /// `v_readlane` on the console wave, whatever EXEC holds. The lane (the low six bits) is a

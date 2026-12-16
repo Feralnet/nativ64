@@ -1422,14 +1422,15 @@ fn native_wave64_takes(
 
 /// Puts a wave64 compute program in the paired form (`structure::pair_waves`) on a host of
 /// 32-lane subgroups, or says why not (the offset of the instruction, 0 for the launch).
-/// It runs masks and lane reads; shuffles within a half and wave reductions are refused.
+/// It runs masks, lane reads, shuffles within a half and integer wave reductions; float
+/// reductions are refused.
 pub(crate) fn prepare_paired(
     func: &ir::Func,
     st: &mut structure::Structured,
     subgroup_size: u32,
     rec: &Record,
 ) -> Result<(), (usize, String)> {
-    use structure::LaneUse;
+    use structure::{LaneUse, Scan, WaveOp};
     let at_launch = |why: &str| Err((0, why.to_string()));
     let StageData::Compute(c) = &rec.data else {
         return at_launch("only compute programs");
@@ -1449,13 +1450,17 @@ pub(crate) fn prepare_paired(
         let name = i.instr.name();
         let lane = paired.masks.lanes.get(&i.instr.at);
         let why = match lane {
-            Some(
-                LaneUse::Swizzle { .. }
-                | LaneUse::Quad { .. }
-                | LaneUse::RowShift { .. }
-                | LaneUse::Gather,
-            ) => "a shuffle within a half",
-            Some(LaneUse::WaveOut { .. } | LaneUse::WaveSkip) => "a reduction over the wave",
+            Some(LaneUse::WaveOut {
+                op: WaveOp::FAdd | WaveOp::FAdd16 | WaveOp::FMin | WaveOp::FMax,
+                ..
+            }) => "a float reduction over the wave",
+            // both halves run the instruction, and a scalar can only hold one of them
+            Some(LaneUse::WaveOut { scan, .. })
+                if *scan != Scan::Reduce
+                    && i.dsts.iter().any(|(r, _)| !matches!(r, ir::Reg::V(_))) =>
+            {
+                "a scalar read of a prefix scan"
+            }
             Some(LaneUse::EarlyCount) => "a lane count taken before its instruction",
             // a single mask word has no other half to take the second ballot from
             Some(LaneUse::FirstSet | LaneUse::MaskFirst) if i.srcs[0].len() != 2 => {
@@ -1469,7 +1474,19 @@ pub(crate) fn prepare_paired(
                 "a lane-ordered or global data share operation"
             }
             _ if structure::implicit_derivatives(name) => "implicit derivatives",
-            _ if i.instr.dpp.is_some() || name.starts_with("v_permlane") => "a lane permutation",
+            _ if (i.instr.dpp.is_some() || name.starts_with("v_permlane"))
+                && !matches!(
+                    lane,
+                    Some(
+                        LaneUse::Quad { .. }
+                            | LaneUse::RowShift { .. }
+                            | LaneUse::WaveSkip
+                            | LaneUse::WaveOut { .. }
+                    )
+                ) =>
+            {
+                "a lane permutation"
+            }
             None if name == "v_readlane_b32" || name == "v_readfirstlane_b32" => {
                 "a lane read without a meaning"
             }
