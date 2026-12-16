@@ -769,7 +769,13 @@ fn paired_integer_scans_on_a_device() {
     body.insert(3, "v_mov_b32 v11, 0");
     check_direct(&body, &["v10", "v11"], |w, l| {
         if 64 * w + l > 3 {
-            vec![before(w, l + 1), before(w, 64)]
+            // this section has no identity for the lanes EXEC leaves out: all count
+            let all = |n: u32| {
+                (64 * w..64 * w + n)
+                    .map(value)
+                    .fold(0u32, u32::wrapping_add)
+            };
+            vec![all(l + 1), all(64)]
         } else {
             vec![0, 0]
         }
@@ -782,12 +788,19 @@ fn paired_integer_scans_on_a_device() {
 #[test]
 fn paired_group_prefix_sum_across_four_waves_on_a_device() {
     let mut body = vec!["v_mov_b32 v6, v4".to_string()];
-    for (bit, offset) in [(1, 30), (2, 60), (4, 120), (8, 240), (16, 480)] {
+    // the mask of each step is a number, as the console compiler writes it
+    for (word, offset) in [
+        (0xaaaa_aaaau32, 30),
+        (0xcccc_cccc, 60),
+        (0xf0f0_f0f0, 120),
+        (0xff00_ff00, 240),
+        (0xffff_0000, 480),
+    ] {
         body.extend([
             format!("ds_swizzle_b32 v5, v6 offset:{offset}"),
-            format!("v_and_b32 v7, {bit}, v3"),
-            "[w64] v_cmp_ne_u32 vcc, 0, v7".into(),
-            "[w64] v_cndmask_b32_e32 v5, 0, v5, vcc".into(),
+            format!("s_mov_b32 s20, {word:#x}"),
+            format!("s_mov_b32 s21, {word:#x}"),
+            "[w64] v_cndmask_b32_e64 v5, 0, v5, s[20:21]".into(),
             "v_add_nc_u32 v6, v6, v5".into(),
         ]);
     }
