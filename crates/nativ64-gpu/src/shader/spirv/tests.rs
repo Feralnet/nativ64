@@ -545,8 +545,9 @@ fn interp_wave(
                         sts[n].out.insert((reg, false), x);
                     }
                 }
-                // The invocation whose dynamic index names this lane gives its value, the
+                // The lane the dynamic index names takes that invocation's value, the
                 // lanes named by nobody keep the old one (EXEC does not gate the write).
+                // The writer may sit in another host subgroup of the same console wave.
                 Some(LaneUse::WriteLaneDyn) => {
                     let xs: Vec<u32> = sts
                         .iter()
@@ -560,12 +561,11 @@ fn interp_wave(
                     let (reg, val) = i.dsts[0];
                     let old = i.imps.iter().find(|(r, _)| *r == reg).unwrap().1;
                     for n in 0..sts.len() {
-                        let g0 = n / host * host;
-                        let end = (g0 + host).min(xs.len());
                         let mine = sts[n].lane % wave;
+                        let same_wave = sts[n].lane / wave;
                         let old_x = as_u32(rd(&sts[n].env, old)?);
-                        let x = (g0..end)
-                            .find(|&l| idxs[l] % wave == mine)
+                        let x = (0..xs.len())
+                            .find(|&l| sts[l].lane / wave == same_wave && idxs[l] % wave == mine)
                             .map_or(old_x, |l| xs[l]);
                         sts[n].env.insert(val, Opd::V(x));
                         sts[n].out.insert((reg, false), x);
@@ -16684,8 +16684,8 @@ fn a_dynamic_writelane_wave32_gives_every_lane_its_exact_value() {
 
 #[test]
 fn a_dynamic_writelane_wave64_gives_every_lane_its_exact_value() {
-    // same with a wave64 (7^-1 mod 64 = 55); on host subgroups of 32 the write only
-    // reaches the lanes of the writer's own half
+    // same with a wave64 (7^-1 mod 64 = 55); the write reaches every lane of the wave
+    // on every host subgroup size
     let lines = ["[w64] v_mov_b32 v8, v1", "[w64] v_writelane_b32 v8, s0, s5"];
     assert_eq!(lane_uses(&lines), [LaneUse::WriteLaneDyn]);
     let (fun, s) = wave_ok(&lines);
@@ -16693,18 +16693,12 @@ fn a_dynamic_writelane_wave64_gives_every_lane_its_exact_value() {
     validate(&translate(&fun, &s).unwrap().words);
     for host in [64, 32] {
         let out = lock(&fun, &s, 64, host, |l| {
-            vec![
-                (S0, 1000 + l),
-                (Reg::S(5), (l * 7 + 3) % 64),
-                (V1, 100 + l),
-            ]
+            vec![(S0, 1000 + l), (Reg::S(5), (l * 7 + 3) % 64), (V1, 100 + l)]
         });
         for (n, o) in out.iter().enumerate() {
             let n = n as u32;
             let writer = (n + 61) * 55 % 64;
-            let reached = host == 64 || writer / 32 == n / 32;
-            let want = if reached { 1000 + writer } else { 100 + n };
-            assert_eq!(get(o, Reg::V(8)), want, "host {host} lane {n}");
+            assert_eq!(get(o, Reg::V(8)), 1000 + writer, "host {host} lane {n}");
         }
     }
 }
@@ -16774,6 +16768,21 @@ fn two_dynamic_writelanes_in_a_row_reach_their_own_lanes() {
         let w = n % 32;
         let want = if w < 16 { 1000 + n } else { 2000 + n - 16 };
         assert_eq!(get(o, Reg::V(8)), want, "lane {n}");
+    }
+}
+
+#[test]
+fn a_writelane_whose_lane_source_is_not_an_sgpr_is_refused() {
+    // the dynamic lane index must come from an SGPR; a vector source is not modeled
+    for lines in [
+        vec!["v_mov_b32 v8, v1", "v_writelane_b32 v8, s0, v1"],
+        vec!["[w64] v_mov_b32 v8, v1", "[w64] v_writelane_b32 v8, s0, v1"],
+    ] {
+        assert!(lane_uses(&lines).is_empty(), "{lines:?}");
+        assert_eq!(first_cross_lane(&lines), "v_writelane_b32", "{lines:?}");
+        let fun = func(&lines);
+        let e = structure(&fun).unwrap_err().to_string();
+        assert!(e.contains("v_writelane_b32"), "{e}");
     }
 }
 

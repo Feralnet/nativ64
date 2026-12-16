@@ -2347,7 +2347,13 @@ fn lane_use(
                 if let Some(lane) = lane_of(src(1)) {
                     return Some(LaneUse::WriteLane { lane });
                 }
-                return matches!(src(1), Some(Src::Val(_))).then_some(LaneUse::WriteLaneDyn);
+                // a dynamic lane index has to come from an SGPR; a vector source is refused
+                return match src(1) {
+                    Some(Src::Val(v)) if matches!(f.vals[v.0 as usize].reg, Reg::S(_)) => {
+                        Some(LaneUse::WriteLaneDyn)
+                    }
+                    _ => None,
+                };
             }
             _ => return None,
         };

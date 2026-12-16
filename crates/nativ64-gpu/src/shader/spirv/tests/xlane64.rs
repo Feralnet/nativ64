@@ -164,3 +164,156 @@ fn mbcnt_wave64_masked_counts_only_set_lanes_of_both_halves() {
         l.saturating_sub(32)
     });
 }
+
+// DPP16 rows and dynamic v_writelane, run as emitted SPIR-V on a 32-lane host subgroup.
+
+/// Builds the wave32 probe of `lines`, runs two full waves of 32 lanes on a 32-lane host
+/// subgroup with per-lane `input`, and returns the probe and the device's outputs.
+fn run32(lines: &[&str], input: impl Fn(u32) -> Vec<(Reg, u32)>) -> Option<(Probe, Vec<u32>)> {
+    if !gpu::enabled() {
+        return None;
+    }
+    let (f, mut s) = wave_ok(lines);
+    s.exchange = crate::shader::io::refuse_wave(&f, &s, 32, false).unwrap();
+    assert!(!s.cooperative);
+    let p = translate_wave(&f, &s, 32).unwrap();
+    validate(&p.words);
+    let _lock = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let g = Gpu::new().unwrap();
+    if let Err(e) = g.subgroups.full_size(32) {
+        eprintln!("full subgroup32 execution unavailable: {e}");
+        return None;
+    }
+    let run = g
+        .load_full_wave32(&p.words, 64 * p.inputs.len(), 64 * p.outputs.len())
+        .unwrap();
+    let ins: Vec<u32> = (0..64u32)
+        .flat_map(|l| {
+            let v = input(l);
+            p.inputs
+                .iter()
+                .map(move |r| v.iter().find(|(x, _)| *x == *r).map_or(0, |(_, x)| *x))
+        })
+        .collect();
+    let got = run.go(&ins).unwrap();
+    Some((p, got))
+}
+
+/// The device's value of `reg` in every lane of two 32-lane waves, checked against `want`
+/// and against the evaluator.
+fn check32(
+    what: &str,
+    lines: &[&str],
+    f: &Func,
+    s: &Structured,
+    input: impl Fn(u32) -> Vec<(Reg, u32)>,
+    reg: Reg,
+    want: impl Fn(u32) -> u32,
+) -> Option<()> {
+    let (p, got) = run32(lines, &input)?;
+    let at = p.outputs.iter().position(|k| *k == (reg, false)).unwrap();
+    let mut s = s.clone();
+    s.exchange = crate::shader::io::refuse_wave(f, &s, 32, false).unwrap();
+    let evaluator = lock(f, &s, 64, 32, &input);
+    for lane in 0..64u32 {
+        let w = want(lane);
+        assert_eq!(
+            got[lane as usize * p.outputs.len() + at],
+            w,
+            "{what}: lane {lane}"
+        );
+        assert_eq!(
+            get(&evaluator[lane as usize], reg),
+            w,
+            "{what}: the evaluator disagrees at lane {lane}"
+        );
+    }
+    Some(())
+}
+
+#[test]
+fn dpp_row_shl_1_reads_lane_r_plus_1_of_each_16_lane_row_on_the_gpu() {
+    // lane 14 reads lane 15, lane 15 keeps its old value (no bound_ctrl)
+    let lines = ["v_mov_b32_dpp v2, v1 row_shl:1 row_mask:0xf bank_mask:0xf"];
+    let (f, s) = wave_ok(&lines);
+    let input = |l: u32| vec![(V1, 100 + l), (Reg::V(2), 900 + l)];
+    check32("row_shl:1", &lines, &f, &s, input, Reg::V(2), |l| {
+        if l % 16 < 15 {
+            100 + l + 1
+        } else {
+            900 + l
+        }
+    });
+}
+
+#[test]
+fn dpp_row_shl_15_reads_lane_15_of_each_16_lane_row_on_the_gpu() {
+    // lane 0 of each row reads lane 15, the other lanes get zero (bound_ctrl)
+    let lines = ["v_mov_b32_dpp v2, v1 row_shl:15 row_mask:0xf bank_mask:0xf bound_ctrl:1"];
+    let (f, s) = wave_ok(&lines);
+    let input = |l: u32| vec![(V1, 100 + l), (Reg::V(2), 900 + l)];
+    check32("row_shl:15", &lines, &f, &s, input, Reg::V(2), |l| {
+        if l % 16 == 0 {
+            100 + (l & !15) + 15
+        } else {
+            0
+        }
+    });
+}
+
+#[test]
+fn dpp_row_mirror_flips_each_16_lane_row_on_the_gpu() {
+    let lines = ["v_mov_b32_dpp v2, v1 row_mirror row_mask:0xf bank_mask:0xf"];
+    let (f, s) = wave_ok(&lines);
+    let input = |l: u32| vec![(V1, 100 + l), (Reg::V(2), 900 + l)];
+    check32("row_mirror", &lines, &f, &s, input, Reg::V(2), |l| {
+        100 + (l & !15) + (15 - l % 16)
+    });
+}
+
+#[test]
+fn a_dynamic_writelane_with_a_uniform_index_writes_only_that_lane_on_the_gpu() {
+    // s5 names lane 5 of each wave: lane 5 gets 77, every other lane keeps its old value
+    let lines = ["v_mov_b32 v8, v1", "v_writelane_b32 v8, s0, s5"];
+    let (f, s) = wave_ok(&lines);
+    let input = |l: u32| vec![(S0, 77), (Reg::S(5), 5), (V1, 100 + l)];
+    check32(
+        "writelane uniform idx",
+        &lines,
+        &f,
+        &s,
+        input,
+        Reg::V(8),
+        |l| {
+            if l % 32 == 5 {
+                77
+            } else {
+                100 + l
+            }
+        },
+    );
+}
+
+#[test]
+fn a_dynamic_writelane_wave64_with_an_index_above_31_reaches_that_lane_on_a_32_host() {
+    // the uniform index names lane 40 of the wave, which sits in the second 32-lane host
+    // subgroup: lane 40 gets 77, every other lane keeps its old value
+    let lines = ["[w64] v_mov_b32 v8, v1", "[w64] v_writelane_b32 v8, s0, s5"];
+    let (f, s) = wave_ok(&lines);
+    let input = |l: u32| vec![(S0, 77), (Reg::S(5), 40), (V1, 100 + l)];
+    check64(
+        "writelane w64 idx 40",
+        &lines,
+        &f,
+        &s,
+        input,
+        Reg::V(8),
+        |l| {
+            if l == 40 {
+                77
+            } else {
+                100 + l
+            }
+        },
+    );
+}

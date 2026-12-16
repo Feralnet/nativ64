@@ -620,7 +620,8 @@ impl<'a> Tr<'a> {
         let lane = self.g.op(Op::BitwiseAnd, tu, &[id, mask]);
         let n = self.g.k(u32::from(amount));
         let sum = self.g.op(Op::IAdd, tu, &[lane, n]);
-        let inside = self.g.op(Op::ULessThan, tb, &[sum, mask]);
+        let sixteen = self.g.k(16);
+        let inside = self.g.op(Op::ULessThan, tb, &[sum, sixteen]);
         let source = self.g.op(Op::IAdd, tu, &[id, n]);
         let safe = self.g.select(inside, source, id);
         let shifted = self.g.shuffle(x, safe);

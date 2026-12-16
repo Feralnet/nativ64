@@ -287,12 +287,19 @@ impl Tr<'_> {
         Ok(self.g.select(valid, value, otherwise))
     }
 
-    pub(super) fn cooperative_row_shl(&mut self, x: u32, old: u32, amount: u8, zero: bool) -> R<u32> {
+    pub(super) fn cooperative_row_shl(
+        &mut self,
+        x: u32,
+        old: u32,
+        amount: u8,
+        zero: bool,
+    ) -> R<u32> {
         let index = self.console_index();
         let (fifteen, mask, shift) = (self.g.k(15), self.g.k(63), self.g.k(u32::from(amount)));
         let row_lane = self.g.ibin(IBin::And, index, fifteen);
         let sum = self.g.ibin(IBin::Add, row_lane, shift);
-        let valid = self.g.icmp(ICmp::ULt, sum, fifteen);
+        let sixteen = self.g.k(16);
+        let valid = self.g.icmp(ICmp::ULt, sum, sixteen);
         let lane = self.g.ibin(IBin::And, index, mask);
         let target = self.g.ibin(IBin::Add, lane, shift);
         let fallback = self.g.k(0);

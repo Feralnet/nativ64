@@ -2005,17 +2005,11 @@ impl Tr<'_> {
                     let mask = self.g.k(if i.instr.wave32 { 31 } else { 63 });
                     let tu = self.g.t_u32();
                     let want = self.g.op(Op::BitwiseAnd, tu, &[n, mask]);
-                    // the invocation whose dynamic index names this lane gives its value
-                    // (an Or-reduction, as for a dynamic readlane); the lanes no one names
-                    // keep the old value
-                    let (tb, zero, one) = (self.g.t_bool(), self.g.k(0), self.g.k(1));
+                    // only the lane the index names takes the value; every other lane
+                    // keeps the old one, whatever the host subgroup size and through EXEC
+                    let tb = self.g.t_bool();
                     let is = self.g.op(Op::IEqual, tb, &[want, me]);
-                    let mine = self.g.select(is, x, zero);
-                    let mark = self.g.select(is, one, zero);
-                    let hit = self.g.group_op(WaveOp::Or, Scan::Reduce, mark);
-                    let hit = self.g.icmp(ICmp::Ne, hit, zero);
-                    let r = self.g.group_op(WaveOp::Or, Scan::Reduce, mine);
-                    let r = self.g.select(hit, r, old);
+                    let r = self.g.select(is, x, old);
                     wave = Wave::Result(Opd::V(r));
                 }
                 Some(u @ (LaneUse::ReadLane { .. } | LaneUse::ReadLaneDyn)) => {
