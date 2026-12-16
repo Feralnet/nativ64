@@ -2811,3 +2811,31 @@ fa020264014009ff	[w64] v_add_f16_dpp v1, v1, v1 row_mirror row_mask:0xf bank_mas
 # Hand-encoded (llvm-mc refuses a VGPR lane select): v_writelane_b32 with src1 = v1, to test its refusal.
 080061d700020202	v_writelane_b32 v8, s0, v1
 080061d700020202	[w64] v_writelane_b32 v8, s0, v1
+8600042c	v_lshrrev_b32 v2, 6, v0
+bf000636	v_and_b32 v3, 63, v0
+83060c2c	v_lshrrev_b32 v6, 3, v3
+06050c4a	v_add_nc_u32 v6, v6, v2
+00030a7e	v_mov_b32 v5, v0
+040d827d	[w64] v_cmp_lt_u32 vcc, v4, v6
+05070a4a	v_add_nc_u32 v5, v5, v3
+fbff89bf	[w64] s_cbranch_execnz -5
+9f06827d	[w64] v_cmp_lt_u32 vcc, 31, v3
+6a2484be	[w64] s_and_saveexec_b64 s[4:5], vcc
+010088bf	[w64] s_cbranch_execz 1
+a806827d	[w64] v_cmp_lt_u32 vcc, 40, v3
+05070e02	[w64] v_cndmask_b32 v7, v5, v3, vcc
+82001034	v_lshlrev_b32 v8, 2, v0
+000034d808050000	ds_write_b32 v8, v5
+a100124a	v_add_nc_u32 v9, 33, v0
+bf121236	v_and_b32 v9, 63, v9
+ff1212367f000000	v_and_b32 v9, 127, v9
+ff121236ff000000	v_and_b32 v9, 255, v9
+82121234	v_lshlrev_b32 v9, 2, v9
+0000d8d80900000a	ds_read_b32 v10, v9
+001070e008050380	buffer_store_dword v5, v8, s[12:15], 0 offen
+001470e008070380	buffer_store_dword v7, v8, s[12:15], 0 offen offset:1024
+001870e0080a0380	buffer_store_dword v10, v8, s[12:15], 0 offen offset:2048
+faff89bf	[w64] s_cbranch_execnz -6
+8108084a	v_add_nc_u32 v4, 1, v4
+ff0a0a4a64000000	v_add_nc_u32 v5, 100, v5
+86000c2c	v_lshrrev_b32 v6, 6, v0

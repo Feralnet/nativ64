@@ -518,6 +518,31 @@ impl Gpu {
         self.run_stage_out_at(words, groups, 0, user, tables, images, out_words)
     }
 
+    /// `run_stage` on a pipeline that requires full subgroups of `width` (what the backend
+    /// does for `Translated::full_subgroups`).
+    pub fn run_stage_full(
+        &self,
+        words: &[u32],
+        groups: [u32; 3],
+        width: u32,
+        out_words: usize,
+    ) -> Result<Vec<u32>, String> {
+        let required = self.subgroups.full_size(width)?;
+        self.run_stage_sized(
+            words,
+            groups,
+            0,
+            &[],
+            &[],
+            &[],
+            out_words,
+            None,
+            u64::MAX,
+            Some(required),
+        )
+        .map(|(out, _)| out)
+    }
+
     /// `run_stage` with the output buffer's address in user dwords `out_at` and `out_at + 1`.
     #[allow(clippy::too_many_arguments)]
     pub fn run_stage_out_at(
@@ -558,6 +583,35 @@ impl Gpu {
         out_words: usize,
         cached_host: Option<bool>,
         wait_ns: u64,
+    ) -> Result<(Vec<u32>, Vec<Vec<f32>>), String> {
+        self.run_stage_sized(
+            words,
+            groups,
+            out_at,
+            user,
+            tables,
+            images,
+            out_words,
+            cached_host,
+            wait_ns,
+            None,
+        )
+    }
+
+    /// `full_required`: full subgroups of that required size (0: the default size).
+    #[allow(clippy::too_many_arguments)]
+    fn run_stage_sized(
+        &self,
+        words: &[u32],
+        groups: [u32; 3],
+        out_at: u64,
+        user: &[(usize, u32)],
+        tables: &[(usize, Vec<u32>)],
+        images: &[StageImage],
+        out_words: usize,
+        cached_host: Option<bool>,
+        wait_ns: u64,
+        full_required: Option<u32>,
     ) -> Result<(Vec<u32>, Vec<Vec<f32>>), String> {
         let e = |x: vk::Result| format!("{x:?}");
         let d = &self.device;
@@ -674,16 +728,23 @@ impl Gpu {
                     None,
                 )
                 .map_err(e)?;
+            let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                .required_subgroup_size(full_required.unwrap_or(0));
+            let mut stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(shader)
+                .name(c"main");
+            if let Some(required) = full_required {
+                stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
+                if required != 0 {
+                    stage = stage.push_next(&mut size);
+                }
+            }
             let pipeline = d
                 .create_compute_pipelines(
                     vk::PipelineCache::null(),
                     &[vk::ComputePipelineCreateInfo::default()
-                        .stage(
-                            vk::PipelineShaderStageCreateInfo::default()
-                                .stage(vk::ShaderStageFlags::COMPUTE)
-                                .module(shader)
-                                .name(c"main"),
-                        )
+                        .stage(stage)
                         .layout(layout)],
                     None,
                 )

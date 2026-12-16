@@ -6114,6 +6114,7 @@ pub(crate) mod stage {
     mod grad_samples;
     mod lds_subword;
     mod loop_exit;
+    mod paired;
     mod pixel_wave32;
     mod pixel_wqm;
     mod uniform_barrier;
