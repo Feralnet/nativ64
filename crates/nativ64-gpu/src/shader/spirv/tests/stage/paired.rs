@@ -184,11 +184,12 @@ fn paired_form_refuses_what_it_cannot_run() {
         e.contains("barrier outside workgroup-converged flow"),
         "{e}"
     );
-    // shuffles within a half are not lowered yet
+    // float reductions have a console order the two halves do not reproduce
+    let section = super::super::crosslane::reduction("v_max_f32", "0xff800000");
     let mut lines = CS_BUFFER.to_vec();
-    lines.push("ds_swizzle_b32 v1, v0 offset:0x8000");
+    lines.extend(section.iter().map(String::as_str));
     let e = paired(&cs_blob(&lines, &CsSpec::new(4 << 1, [64, 1, 1]))).unwrap_err();
-    assert!(e.contains("a shuffle within a half"), "{e}");
+    assert!(e.contains("a float reduction"), "{e}");
     let p = cs_blob(&CS_BUFFER, &CsSpec::new(4 << 1, [96, 1, 1]));
     let e = paired(&p).unwrap_err();
     assert!(e.contains("partial"), "{e}");
@@ -244,26 +245,40 @@ fn gated(p: &ParsedShader) -> Translated {
     t
 }
 
-/// Runs the program and checks every result of every console lane against `want(wave,
-/// lane)`, computed here from the console's rules.
-fn check(body: &[&str], results: &[&str], want: impl Fn(u32, u32) -> Vec<u32>) {
-    let t = gated(&lane_program(body, results));
-    let Some(g) = device() else { return };
+/// The first `words` of the buffer after one dispatch, unless no device can run it.
+fn run(t: &Translated, words: usize) -> Option<Vec<u32>> {
+    let g = device()?;
     if !g
         .subgroups
         .can_require(ash::vk::ShaderStageFlags::COMPUTE, 32)
         || g.subgroups.full_size(32).is_err()
     {
         println!("skipped: this device cannot require full compute subgroups of 32");
-        return;
+        return None;
     }
     let _lock = super::super::GPU_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    Some(
+        g.run_stage_full(&t.words, [1, 1, 1], t.full_subgroups, words)
+            .unwrap(),
+    )
+}
+
+/// Runs the program and checks every result of every console lane against `want(wave,
+/// lane)`, computed here from the console's rules.
+fn check(body: &[&str], results: &[&str], want: impl Fn(u32, u32) -> Vec<u32>) {
+    check_lanes(gated(&lane_program(body, results)), results, want)
+}
+
+/// `check` for a program another path would take: the paired gate is called directly.
+fn check_direct(body: &[&str], results: &[&str], want: impl Fn(u32, u32) -> Vec<u32>) {
+    check_lanes(paired(&lane_program(body, results)).unwrap(), results, want)
+}
+
+fn check_lanes(t: Translated, results: &[&str], want: impl Fn(u32, u32) -> Vec<u32>) {
     let words = results.len() * LANES as usize;
-    let out = g
-        .run_stage_full(&t.words, [1, 1, 1], t.full_subgroups, words)
-        .unwrap();
+    let Some(out) = run(&t, words) else { return };
     for n in 0..LANES {
         let want = want(n / 64, n % 64);
         assert_eq!(want.len(), results.len());
@@ -620,4 +635,278 @@ fn paired_leaves_a_mask_rank_to_native_wave64() {
     assert!(e.contains("a wave64 program with a rank in a mask"), "{e}");
     assert_eq!(at(64, true).unwrap().full_subgroups, 64);
     assert_eq!(at(32, false).unwrap().full_subgroups, 32);
+}
+
+/// `ds_swizzle` in every mode, a DPP quad permutation and row shift and `ds_bpermute` all stay
+/// inside their 32-lane half; a source EXEC leaves out reads 0.
+#[test]
+fn paired_shuffles_within_a_half_on_a_device() {
+    let body = [
+        // broadcast lanes 31 and 5, xor 1, quad reversal, rotate 3 both ways, bit reversal
+        "ds_swizzle_b32 v10, v4 offset:0x3e0",
+        "ds_swizzle_b32 v11, v4 offset:0xa0",
+        "ds_swizzle_b32 v12, v4 offset:0x41f",
+        "ds_swizzle_b32 v13, v4 offset:0x801b",
+        "ds_swizzle_b32 v14, v4 offset:0xc060",
+        "ds_swizzle_b32 v15, v4 offset:0xc460",
+        "ds_swizzle_b32 v16, v4 offset:0xe000",
+        "v_mov_b32_dpp v17, v4 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf",
+        "v_mov_b32_dpp v18, v4 row_shr:3 row_mask:0xf bank_mask:0xf bound_ctrl:1",
+        // the address names a lane of the other half: it wraps inside its own
+        "v_sub_nc_u32 v5, 31, v3",
+        "v_lshlrev_b32 v5, 2, v5",
+        "ds_bpermute_b32 v19, v5, v4",
+        "v_add_nc_u32 v6, 32, v3",
+        "v_lshlrev_b32 v6, 2, v6",
+        "ds_bpermute_b32 v20, v6, v4",
+        // lanes 1 mod 4 are out: they keep 7, and reading them gives 0
+        "v_mov_b32 v21, 7",
+        "v_mov_b32 v22, 7",
+        "v_and_b32 v7, 3, v3",
+        "[w64] v_cmp_ne_u32 vcc, 1, v7",
+        "[w64] s_and_saveexec_b64 s[10:11], vcc",
+        "ds_swizzle_b32 v21, v4 offset:0x41f",
+        "ds_bpermute_b32 v22, v5, v4",
+        "[w64] s_mov_b64 exec, s[10:11]",
+    ];
+    let results = [
+        "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22",
+    ];
+    check(&body, &results, |w, l| {
+        let (half, i) = (l & 32, l & 31);
+        let at = |i: u32| 1000 + 64 * w + half + i;
+        let on = |i: u32| (half + i) % 4 != 1;
+        let masked = |i: u32| if on(i) { at(i) } else { 0 };
+        vec![
+            at(31),
+            at(5),
+            at(i ^ 1),
+            at((i & !3) | (3 - (i & 3))),
+            at((i + 3) & 31),
+            at((i + 29) & 31),
+            at(i.reverse_bits() >> 27),
+            at(i ^ 1),
+            if i % 16 >= 3 { at(i - 3) } else { 0 },
+            at(31 - i),
+            at(i),
+            if on(i) { masked(i ^ 1) } else { 7 },
+            if on(i) { masked(31 - i) } else { 7 },
+        ]
+    });
+}
+
+/// Integer reductions over the whole wave, each half's inactive lanes left out, over values
+/// that reach the sign bit and wrap.
+#[test]
+fn paired_integer_reductions_on_a_device() {
+    for (name, identity, op) in [
+        ("v_add_nc_u32", "0", WaveOp::IAdd),
+        ("v_min_u32", "-1", WaveOp::UMin),
+        ("v_max_u32", "0", WaveOp::UMax),
+        ("v_min_i32", "0x7fffffff", WaveOp::SMin),
+        ("v_max_i32", "0x80000000", WaveOp::SMax),
+        ("v_and_b32", "-1", WaveOp::And),
+        ("v_or_b32", "0", WaveOp::Or),
+        ("v_xor_b32", "0", WaveOp::Xor),
+    ] {
+        let section = super::super::crosslane::reduction(name, identity);
+        let mut body = vec![
+            "v_mov_b32 v40, v0",
+            "v_mul_lo_u32 v0, 0x9e3779b9, v40",
+            "v_mov_b32 v11, 7",
+            "[w64] v_cmp_lt_u32 vcc, 3, v40",
+            "[w64] s_and_saveexec_b64 s[2:3], vcc",
+        ];
+        body.extend(section.iter().map(String::as_str));
+        body.extend([
+            "v_mov_b32 v11, v3",
+            "[w64] s_mov_b64 exec, s[40:41]",
+            "v_mov_b32 v10, s7",
+            "v_mov_b32 v0, v40",
+        ]);
+        check_direct(&body, &["v10", "v11"], |w, l| {
+            let want = (64 * w..64 * w + 64)
+                .filter(|&t| t > 3)
+                .map(|t| t.wrapping_mul(0x9e37_79b9))
+                .fold(super::super::identity(op), |a, b| {
+                    super::super::group_step(op, a, b)
+                });
+            vec![want, if 64 * w + l > 3 { want } else { 7 }]
+        });
+    }
+}
+
+/// Inclusive and exclusive prefix sums continue from the lower half into the upper one.
+#[test]
+fn paired_integer_scans_on_a_device() {
+    let value = |t: u32| t.wrapping_mul(0x9e37_79b9);
+    let head = [
+        "v_mov_b32 v40, v0",
+        "v_mul_lo_u32 v0, 0x9e3779b9, v40",
+        "v_mov_b32 v10, 0",
+        "[w64] v_cmp_lt_u32 vcc, 3, v40",
+        "[w64] s_and_saveexec_b64 s[2:3], vcc",
+    ];
+    let tail = ["[w64] s_mov_b64 exec, s[40:41]", "v_mov_b32 v0, v40"];
+    // the lanes before lane `l` of wave `w` that EXEC holds
+    let before = move |w: u32, l: u32| {
+        (64 * w..64 * w + l)
+            .filter(|&t| t > 3)
+            .map(value)
+            .fold(0u32, u32::wrapping_add)
+    };
+    let mut body = head.to_vec();
+    body.extend(super::super::cooperative::WAVE64_PREFIX_SUM);
+    body.push("v_mov_b32 v10, v2");
+    body.extend(tail);
+    check_direct(&body, &["v10"], |w, l| {
+        vec![if 64 * w + l > 3 { before(w, l) } else { 0 }]
+    });
+    let mut body = head.to_vec();
+    body.extend(super::super::cooperative::cooperative_sum_section());
+    body.extend(["v_mov_b32 v10, v4", "v_mov_b32 v11, v5"]);
+    body.extend(tail);
+    body.insert(3, "v_mov_b32 v11, 0");
+    check_direct(&body, &["v10", "v11"], |w, l| {
+        if 64 * w + l > 3 {
+            vec![before(w, l + 1), before(w, 64)]
+        } else {
+            vec![0, 0]
+        }
+    });
+}
+
+/// The shape of a wave prefix sum over the group: in each half an inclusive sum by five
+/// swizzle broadcasts, the lower total added to the upper half, lane 63 leaving the wave's
+/// total in LDS, a barrier, then each wave loops over the totals of the waves before it.
+#[test]
+fn paired_group_prefix_sum_across_four_waves_on_a_device() {
+    let mut body = vec!["v_mov_b32 v6, v4".to_string()];
+    for (bit, offset) in [(1, 30), (2, 60), (4, 120), (8, 240), (16, 480)] {
+        body.extend([
+            format!("ds_swizzle_b32 v5, v6 offset:{offset}"),
+            format!("v_and_b32 v7, {bit}, v3"),
+            "[w64] v_cmp_ne_u32 vcc, 0, v7".into(),
+            "[w64] v_cndmask_b32_e32 v5, 0, v5, vcc".into(),
+            "v_add_nc_u32 v6, v6, v5".into(),
+        ]);
+    }
+    body.extend(
+        [
+            "v_readlane_b32 s6, v6, 31",
+            "s_mov_b32 s20, 0",
+            "s_mov_b32 s21, -1",
+            "[w64] v_cndmask_b32_e64 v5, 0, s6, s[20:21]",
+            "v_add_nc_u32 v6, v6, v5",
+            "v_lshlrev_b32 v12, 2, v2",
+            "v_mbcnt_lo_u32_b32 v9, -1, 0",
+            "v_mbcnt_hi_u32_b32 v9, -1, v9",
+            "[w64] v_cmp_eq_u32 vcc, 63, v9",
+            "[w64] s_and_saveexec_b64 s[10:11], vcc",
+            "ds_write_b32 v12, v6",
+            "[w64] s_mov_b64 exec, s[10:11]",
+            "s_barrier",
+            "v_readfirstlane_b32 s7, v2",
+            "s_mov_b32 s8, 0",
+            "s_mov_b32 s6, 0",
+            "s_cmp_lt_u32 s6, s7",
+            "s_cbranch_scc0 9",
+            "v_mov_b32 v13, s6",
+            "v_lshlrev_b32 v13, 2, v13",
+            "ds_read_b32 v14, v13",
+            "v_readfirstlane_b32 s9, v14",
+            "s_add_u32 s8, s8, s9",
+            "s_add_u32 s6, s6, 1",
+            "s_cmp_lt_u32 s6, s7",
+            "s_cbranch_scc1 -9",
+            "v_add_nc_u32 v10, s8, v6",
+        ]
+        .map(String::from),
+    );
+    let body: Vec<&str> = body.iter().map(String::as_str).collect();
+    check(&body, &["v6", "v10"], |w, l| {
+        let sum = |end: u32| (0..end).map(|t| 1000 + t).sum::<u32>();
+        let n = 64 * w + l + 1;
+        vec![sum(n) - sum(64 * w), sum(n)]
+    });
+}
+
+/// The LDS read-modify-writes without a SPIR-V atomic, per lane on its own word, and a
+/// compare-and-swap all 64 lanes of a wave race for.
+#[test]
+fn paired_lds_atomics_on_a_device() {
+    let body = [
+        "v_lshlrev_b32 v8, 2, v0",
+        // lane l starts at l & 7
+        "v_and_b32 v5, 7, v3",
+        "ds_write_b32 v8, v5",
+        "v_mov_b32 v6, 4",
+        "ds_inc_rtn_u32 v10, v8, v6",
+        "ds_read_b32 v11, v8",
+        "ds_write_b32 v8, v5",
+        "ds_dec_rtn_u32 v12, v8, v6",
+        "ds_read_b32 v13, v8",
+        "ds_write_b32 v8, v5",
+        "ds_rsub_rtn_u32 v14, v8, v6",
+        "ds_read_b32 v15, v8",
+        "ds_write_b32 v8, v5",
+        "v_mov_b32 v7, 5",
+        "ds_mskor_rtn_b32 v16, v8, v7, v6",
+        "ds_read_b32 v17, v8",
+        "ds_write_b32 v8, v5",
+        // lanes whose word is 3 swap in 77
+        "v_mov_b32 v6, 3",
+        "v_mov_b32 v7, 77",
+        "ds_cmpst_rtn_b32 v18, v8, v6, v7",
+        "ds_read_b32 v19, v8",
+    ];
+    let results = [
+        "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19",
+    ];
+    check_direct(&body, &results, |_, l| {
+        let x = l & 7;
+        vec![
+            x,
+            if x >= 4 { 0 } else { x + 1 },
+            x,
+            if x == 0 || x > 4 { 4 } else { x - 1 },
+            x,
+            4u32.wrapping_sub(x),
+            x,
+            (x & !5) | 4,
+            x,
+            if x == 3 { 77 } else { x },
+        ]
+    });
+}
+
+/// One word per wave: exactly one lane finds it empty, every other one reads the winner.
+#[test]
+fn paired_lds_compare_swap_elects_one_lane_per_wave_on_a_device() {
+    let body = [
+        "v_mov_b32 v6, 0",
+        "v_lshlrev_b32 v7, 2, v2",
+        "v_add_nc_u32 v5, 1000, v0",
+        "ds_cmpst_rtn_b32 v10, v7, v6, v5",
+        "s_barrier",
+        "ds_read_b32 v11, v7",
+    ];
+    let t = paired(&lane_program(&body, &["v10", "v11"])).unwrap();
+    let Some(out) = run(&t, 2 * LANES as usize) else {
+        return;
+    };
+    for w in 0..LANES / 64 {
+        let wave = (w * 64) as usize..(w * 64 + 64) as usize;
+        let winner = out[LANES as usize + wave.start];
+        assert!((1000 + w * 64..1064 + w * 64).contains(&winner), "{winner}");
+        for n in wave {
+            let mine = 1000 + n as u32;
+            let want = if mine == winner { 0 } else { winner };
+            assert_eq!(
+                [out[n], out[LANES as usize + n]],
+                [want, winner],
+                "lane {n}"
+            );
+        }
+    }
 }
