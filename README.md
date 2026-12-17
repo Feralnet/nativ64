@@ -88,11 +88,15 @@ respond to input. State on 2026-12-17, ray tracing off:
 
 - **Geometry is mostly complete.** Whole surfaces were missing because the backend read too
   little of some descriptor heaps and buffers; that is fixed.
-- **What is still wrong**, and being worked on: a colour cast on NVIDIA cards, some skinned meshes
-  missing at high detail, block artefacts from a tiled pass, temporal trails, some materials
-  drawn black.
-- **Stability and speed.** Some runs still stop on an assert. 3D scenes run at less than one
-  frame per second on an RTX 2070: a correct picture comes first, speed after.
+- **Colours are right on NVIDIA cards.** A driver bug around some shader function calls gave
+  every surface a colour cast; the translator no longer emits these calls.
+- **What is still wrong**, and being worked on: interiors far too dark (indirect light), some
+  objects and skinned meshes missing, block artefacts from a tiled pass, temporal trails, some
+  materials drawn black.
+- **Stability and speed.** An assert that stopped some runs came from very long frames; the
+  performance counter is now paced through them. 3D scenes run at less than one frame per
+  second on an RTX 2070: a correct picture comes first, speed after. `NATIV64_OVERLAY=1` shows
+  a performance panel.
 
 How it is built:
 
@@ -105,7 +109,7 @@ How it is built:
   snapshot; [refresh the map](docs/import-map.md#readme-chart) for current coverage.
 - **GPU layer.** `nativ64-gpu` implements the console's Direct3D 12 interface as recorded
   commands replayed on **Vulkan 1.3** (own backend, no vkd3d), with a Wayland swapchain
-  ([`docs/gpu.md`](docs/gpu.md)); its test suite is at **1,448 passing, 0 failing**.
+  ([`docs/gpu.md`](docs/gpu.md)); its test suite is at **1,459 passing, 0 failing**.
 - **Own shader translator.** RDNA2 (GFX10) programs become SPIR-V, including compute, mesh,
   pixel and vertex stages. At `d27c5184` (subgroup 32), **18,755 of 19,101 programs (98.2%)**
   translate and pass `spirv-val`: **2,576 of 2,734 compute, 6,591 of 6,685 mesh, 8,430 of
