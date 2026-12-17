@@ -143,19 +143,19 @@ pub struct Gen {
     size_check_at: usize,
     /// Guarded loads emitted so far.
     guarded_loads: usize,
-    /// Guarded loads kept inline; the following ones call `load_if` (`usize::MAX`: all inline).
-    inline_loads: usize,
-    /// The id of `load_if`, once something calls it.
-    load_fn: Option<u32>,
+    /// Guarded loads that take a branch; the following ones have none (`usize::MAX`: all do).
+    branched_loads: usize,
 }
 
-/// The guarded loads a module keeps inline when it is translated again (`Host`): a 228k-word
-/// compute module with about 1200 of them peaked at 6.3 GB in the NVIDIA compiler, and at
-/// 400 MB with those past this many behind a `DontInline` function.
-const INLINE_GUARDED_LOADS: usize = 256;
-/// Only modules under this size are translated again. The calls are the wrong trade in the
-/// giant ones: a 1.6M-word module with 4800 of them took over 10 GB, against 3.7 GB inline.
-const OUTLINE_BELOW_WORDS: usize = 600_000;
+/// The guarded loads that keep their branch when a module is translated again (`Host`): a
+/// 228k-word compute module with about 1200 of them peaked at 6.3 GB in the NVIDIA compiler,
+/// whose memory follows the number of blocks. Those past this many have no branch
+/// (`guarded_load`). They must not go behind a `DontInline` function: NVIDIA 620.73.04 then
+/// sampled a texture with the descriptor index of another one.
+const BRANCHED_LOADS: usize = 256;
+/// Only modules under this size are translated again: a 1.6M-word one with 4800 guarded loads
+/// compiles in 3.7 GB with all its branches.
+const BRANCHLESS_BELOW_WORDS: usize = 600_000;
 
 impl Gen {
     fn new() -> Self {
@@ -182,44 +182,8 @@ impl Gen {
             dot4: false,
             size_check_at: usize::MAX,
             guarded_loads: 0,
-            inline_loads: usize::MAX,
-            load_fn: None,
+            branched_loads: usize::MAX,
         }
-    }
-
-    /// Appends `u32 load_if(bool valid, u64 address)`, if something calls it: the dword at
-    /// `address` when `valid`, else 0.
-    fn finish_load_fn(&mut self) {
-        let Some(func) = self.load_fn else {
-            return;
-        };
-        let (tu, tb) = (self.t_u32(), self.t_bool());
-        let t64 = self.m.global(Op::TypeInt, None, &[64, 0]);
-        let fnty = self.m.global(Op::TypeFunction, None, &[tu, tb, t64]);
-        let ptr_ty = self.t_ptr(StorageClass::PhysicalStorageBuffer, tu);
-        let zero = self.k(0);
-        let [valid, addr, entry, then, merge, ptr, value, result] =
-            std::array::from_fn(|_| self.m.id());
-        let dont_inline = 2;
-        let words = [
-            inst(Op::Function, &[tu, func, dont_inline, fnty]),
-            inst(Op::FunctionParameter, &[tb, valid]),
-            inst(Op::FunctionParameter, &[t64, addr]),
-            inst(Op::Label, &[entry]),
-            inst(Op::SelectionMerge, &[merge, 0]),
-            inst(Op::BranchConditional, &[valid, then, merge]),
-            inst(Op::Label, &[then]),
-            inst(Op::ConvertUToPtr, &[ptr_ty, ptr, addr]),
-            // MemoryAccess Aligned, 4
-            inst(Op::Load, &[tu, value, ptr, 2, 4]),
-            inst(Op::Branch, &[merge]),
-            inst(Op::Label, &[merge]),
-            inst(Op::Phi, &[tu, result, value, then, zero, entry]),
-            inst(Op::ReturnValue, &[result]),
-            inst(Op::FunctionEnd, &[]),
-        ]
-        .concat();
-        self.m.add_function(&words);
     }
 
     fn check_size(&mut self, limit: usize) -> R<()> {
@@ -910,10 +874,10 @@ pub struct Host {
     pub mesh_alloc_counts: bool,
     /// `shaderIntegerDotProduct`: packed 4x8-bit dot products in one instruction.
     pub integer_dot: bool,
-    /// A module with more guarded loads than this, and under `outline_below_words` with all of
-    /// them inline, is translated again with the loads past this many calling a function.
-    pub inline_guarded_loads: usize,
-    pub outline_below_words: usize,
+    /// A module with more guarded loads than this, and under `branchless_below_words` with a
+    /// branch for each, is translated again without a branch for the loads past this many.
+    pub branched_loads: usize,
+    pub branchless_below_words: usize,
     /// A wave64 compute program the other paths refuse on 32-lane subgroups may run in
     /// the paired form (`structure::pair_waves`): `NATIV64_PAIRWAVE=1` on a device that
     /// can require full subgroups of 32. Off by default.
@@ -935,8 +899,8 @@ impl Default for Host {
             compute_derivatives: Some(ComputeDerivatives::Khr),
             mesh_alloc_counts: false,
             integer_dot: true,
-            inline_guarded_loads: INLINE_GUARDED_LOADS,
-            outline_below_words: OUTLINE_BELOW_WORDS,
+            branched_loads: BRANCHED_LOADS,
+            branchless_below_words: BRANCHLESS_BELOW_WORDS,
             paired_waves: false,
             full_waves_64: false,
         }
@@ -1044,21 +1008,22 @@ fn build<'a>(
 ) -> Result<Built, SpirvError> {
     let mut loads = 0;
     let built = build_once(f, s, io, lanes, host, usize::MAX, &mut loads)?;
-    if loads > host.inline_guarded_loads && built.0.len() < host.outline_below_words {
-        let limit = host.inline_guarded_loads;
+    if loads > host.branched_loads && built.0.len() < host.branchless_below_words {
+        let limit = host.branched_loads;
         return build_once(f, s, io, lanes, host, limit, &mut loads);
     }
     Ok(built)
 }
 
-/// One translation, keeping `inline_loads` guarded loads inline; `loads` receives their number.
+/// One translation with a branch for the first `branched_loads` guarded loads; `loads` receives
+/// the number of guarded loads.
 fn build_once<'a>(
     f: &'a Func,
     s: &'a Structured,
     io: Option<&'a StageIo>,
     lanes: Option<u32>,
     host: Host,
-    inline_loads: usize,
+    branched_loads: usize,
     loads: &mut usize,
 ) -> Result<Built, SpirvError> {
     if rank_width(f, s) != 0 {
@@ -1075,7 +1040,7 @@ fn build_once<'a>(
     super::alu::check_initial_mode(f.mode).map_err(SpirvError::Unsupported)?;
     let mut g = Gen::new();
     g.size_check_at = host.max_module_words;
-    g.inline_loads = inline_loads;
+    g.branched_loads = branched_loads;
     g.initial_mode = f.mode;
     g.dot4 = host.integer_dot;
     let (tu, tb) = (g.t_u32(), g.t_bool());
@@ -1314,7 +1279,6 @@ fn build_once<'a>(
         words.extend(inst(Op::FunctionEnd, &[]));
         t.g.m.add_function(&words);
     }
-    t.g.finish_load_fn();
     *loads = t.g.guarded_loads;
     let mut samplers = Vec::new();
     let mut flags = (false, false, false);

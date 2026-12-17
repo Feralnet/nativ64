@@ -1839,17 +1839,8 @@ impl<'a> Tr<'a> {
     /// The value at `addr` when `valid`, else 0.
     fn guarded_load(&mut self, addr: u32, valid: u32) -> R<u32> {
         self.g.guarded_loads += 1;
-        if self.g.guarded_loads > self.g.inline_loads {
-            let tu = self.g.t_u32();
-            let func = match self.g.load_fn {
-                Some(f) => f,
-                None => {
-                    let f = self.g.m.id();
-                    self.g.load_fn = Some(f);
-                    f
-                }
-            };
-            return Ok(self.g.op(Op::FunctionCall, tu, &[func, valid, addr]));
+        if self.g.guarded_loads > self.g.branched_loads {
+            return Ok(self.branchless_load(addr, valid));
         }
         let tmp = self.tmp_var();
         let tu = self.g.t_u32();
@@ -1861,6 +1852,18 @@ impl<'a> Tr<'a> {
             Ok(())
         })?;
         Ok(self.g.load(tu, tmp))
+    }
+
+    /// `guarded_load` without a branch: an invalid address reads the root block, which is
+    /// always mapped, and the value is dropped.
+    fn branchless_load(&mut self, addr: u32, valid: u32) -> u32 {
+        let (tu, t64) = (self.g.t_u32(), self.t64());
+        let root = self.root();
+        let mapped = self.g.op(Op::ConvertPtrToU, t64, &[root]);
+        let addr = self.g.op(Op::Select, t64, &[valid, addr, mapped]);
+        let v = self.bda_u32(addr);
+        let zero = self.g.k(0);
+        self.g.op(Op::Select, tu, &[valid, v, zero])
     }
 
     pub(super) fn and(&mut self, a: u32, b: Option<u32>) -> u32 {
@@ -2348,6 +2351,8 @@ impl<'a> Tr<'a> {
         let body = std::mem::take(&mut self.g.body);
         let locals = std::mem::take(&mut self.g.locals);
         let terminated = self.g.terminated;
+        // `branchless_load` needs the root pointer, which the entry block alone defines
+        let branched = std::mem::replace(&mut self.g.branched_loads, usize::MAX);
         let tmp = self.res().tmp.take();
         let tmp_hi = self.res().tmp_hi.take();
         let label = self.g.m.id();
@@ -2361,6 +2366,7 @@ impl<'a> Tr<'a> {
         let fbody = std::mem::replace(&mut self.g.body, body);
         let flocals = std::mem::replace(&mut self.g.locals, locals);
         self.g.terminated = terminated;
+        self.g.branched_loads = branched;
         self.g.fwd.clear();
         self.res().tmp = tmp;
         self.res().tmp_hi = tmp_hi;

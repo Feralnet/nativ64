@@ -650,15 +650,16 @@ fn old_descriptor_word_buffer_load(lane_branch: bool) -> ParsedShader {
     ps_tables(&lines)
 }
 
-/// Past the inline limit, a small module's guarded loads call one `load_if` function; under the
-/// limit, or past the size where they stay inline, it is the same as without a limit.
+/// Past the limit, a small module's guarded loads take no branch, and no function is called for
+/// them (the NVIDIA compiler mixes up the values around such calls); under the limit, or past the
+/// size where every branch stays, it is the same as without a limit.
 #[test]
-fn guarded_loads_past_the_limit_call_one_function() {
+fn guarded_loads_past_the_limit_take_no_branch_and_no_call() {
     let p = old_descriptor_word_buffer_load(false);
     let words = |limit: usize, below: usize| {
         let host = Host {
-            inline_guarded_loads: limit,
-            outline_below_words: below,
+            branched_loads: limit,
+            branchless_below_words: below,
             ..Host::default()
         };
         let t = io::translate_stage_on(&p, &[], None, 64, host).unwrap();
@@ -674,15 +675,16 @@ fn guarded_loads_past_the_limit_call_one_function() {
         n
     };
     let all = usize::MAX;
-    let inline = words(all, all);
-    assert_eq!(words(Host::default().inline_guarded_loads, all), inline);
-    assert_eq!(words(0, inline.len()), inline);
+    let branched = words(all, all);
+    assert_eq!(words(Host::default().branched_loads, all), branched);
+    assert_eq!(words(0, branched.len()), branched);
     let out = words(0, all);
-    assert!(count(&out, spirv::Op::FunctionCall) > count(&inline, spirv::Op::FunctionCall));
-    assert_eq!(
-        count(&out, spirv::Op::Function),
-        count(&inline, spirv::Op::Function) + 1
+    assert!(
+        count(&out, spirv::Op::BranchConditional) < count(&branched, spirv::Op::BranchConditional)
     );
+    for op in [spirv::Op::Function, spirv::Op::FunctionCall] {
+        assert_eq!(count(&out, op), count(&branched, op));
+    }
 }
 
 #[test]
