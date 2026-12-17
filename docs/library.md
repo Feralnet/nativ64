@@ -92,6 +92,21 @@ invalid parameter the C runtime rejects with the nativ64 function that raised it
 lists the directory a `CreateFileW` handle opened (host entries of that directory, `.` and `..` first, the rest sorted),
 for information classes 1-3, synchronously (event and APC ignored), with the optional wildcard pattern of the first call.
 
+`api-ms-win-core-threadpool` (`src/api_ms_win_core_threadpool.rs`) serves the system thread pool's
+work objects: `CreateThreadpoolWork`, `SubmitThreadpoolWork`, `WaitForThreadpoolWorkCallbacks`,
+`CloseThreadpoolWork`, `CallbackMayRunLong`, `DisassociateCurrentThreadFromCallback` and the
+default environment's `Initialize`/`DestroyThreadpoolEnvironment`. One process-wide pool is made on
+the first submission with `min(CPUs, 500)` host threads running guest callbacks between the thread
+hooks, a FIFO queue, and one extra thread per `CallbackMayRunLong` call while every worker is busy;
+nothing creates a thread per item. An environment naming a custom pool, cleanup group, cancel or
+finalization callback, activation context, flags or a priority is refused with
+`ERROR_INVALID_PARAMETER` and one log line naming the field. `CloseThreadpoolWork` drops the handle
+at once and the object after its last callback returns. A host panic inside a callback is caught at
+the worker, accounted for, logged once, and the worker returns to the pool. Workers live until the
+process exits: there is no idle retirement and the pool never shrinks, so a `CallbackMayRunLong`
+storm leaves up to 500 guest stacks reserved for the process's lifetime; a title that never calls it
+stays at `min(CPUs, 500)` threads. Timers, waits and I/O completion ports are not implemented.
+
 `steam_api64` (`src/steam_api64.rs`) is an offline Steamworks client: `SteamAPI_Init` succeeds, the title is
 reported as started by Steam, interface getters return a zeroed object, `GetSteamID` returns one fixed local account,
 name/language/country getters return text, and any other `Steam*` function `GetProcAddress` asks for is a no-op
