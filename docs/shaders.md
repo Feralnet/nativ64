@@ -14,16 +14,16 @@ confirm.
 
 ## Reported corpus snapshot
 
-Measured at `57c036c9` with a 32-lane host subgroup: **18,751 of 19,101 programs translated
+Measured at `d27c5184` with a 32-lane host subgroup: **18,755 of 19,101 programs translated
 and validated with `spirv-val`**:
 
 | Stage | Translated and validated | Programs |
 |---|---:|---:|
-| Compute (`cs`) | 2,572 | 2,734 |
+| Compute (`cs`) | 2,576 | 2,734 |
 | Mesh (`mesh`) | 6,591 | 6,685 |
 | Pixel (`ps`) | 8,430 | 8,520 |
 | Vertex (`vs`) | 1,158 | 1,162 |
-| **Total** | **18,751** | **19,101** |
+| **Total** | **18,755** | **19,101** |
 
 The private input corpus is not distributed. `spirv-val` acceptance does not establish
 rendering correctness or GPU execution. The chunk-by-chunk figures below document earlier

@@ -27,7 +27,7 @@
       "bars": [
         {
           "label": "compute",
-          "done": 2572,
+          "done": 2576,
           "total": 2734
         },
         {
@@ -48,10 +48,10 @@
       ],
       "total": {
         "label": "all programs",
-        "done": 18751,
+        "done": 18755,
         "total": 19101
       },
-      "note": "Corpus measured at 57c036c9"
+      "note": "Corpus measured at d27c5184"
     },
     {
       "title": "GPU backend test suite",

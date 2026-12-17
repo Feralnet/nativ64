@@ -22,9 +22,9 @@
 <rect x="24" y="380" width="752" height="246" rx="8" class="box"/>
 <text x="40" y="406" class="fg" font-size="15" font-weight="700">Shaders (RDNA2 to SPIR-V, validated by spirv-val)</text>
 <text x="40" y="442" class="fg" font-size="13">compute</text>
-<text x="760" y="442" class="mute" font-size="12" text-anchor="end">2,572 / 2,734   <tspan class="fg" font-weight="700">94.1%</tspan></text>
+<text x="760" y="442" class="mute" font-size="12" text-anchor="end">2,576 / 2,734   <tspan class="fg" font-weight="700">94.2%</tspan></text>
 <rect x="40" y="449" width="720" height="8" rx="4" class="track"/>
-<rect x="40" y="449" width="677.3" height="8" rx="4" class="fill"/>
+<rect x="40" y="449" width="678.4" height="8" rx="4" class="fill"/>
 <text x="40" y="476" class="fg" font-size="13">mesh</text>
 <text x="760" y="476" class="mute" font-size="12" text-anchor="end">6,591 / 6,685   <tspan class="fg" font-weight="700">98.6%</tspan></text>
 <rect x="40" y="483" width="720" height="8" rx="4" class="track"/>
@@ -38,10 +38,10 @@
 <rect x="40" y="551" width="720" height="8" rx="4" class="track"/>
 <rect x="40" y="551" width="717.5" height="8" rx="4" class="fill"/>
 <text x="40" y="584" class="fg" font-size="13" font-weight="700">all programs</text>
-<text x="760" y="584" class="mute" font-size="12" text-anchor="end">18,751 / 19,101   <tspan class="fg" font-weight="700">98.2%</tspan></text>
+<text x="760" y="584" class="mute" font-size="12" text-anchor="end">18,755 / 19,101   <tspan class="fg" font-weight="700">98.2%</tspan></text>
 <rect x="40" y="591" width="720" height="8" rx="4" class="track"/>
-<rect x="40" y="591" width="706.8" height="8" rx="4" class="fill"/>
-<text x="40" y="612" class="mute" font-size="12">Corpus measured at 57c036c9</text>
+<rect x="40" y="591" width="707.0" height="8" rx="4" class="fill"/>
+<text x="40" y="612" class="mute" font-size="12">Corpus measured at d27c5184</text>
 <path d="M393.0 632H407.0L400.0 643Z" class="arrow"/>
 <rect x="24" y="650" width="752" height="104" rx="8" class="box"/>
 <text x="40" y="676" class="fg" font-size="15" font-weight="700">GPU backend test suite</text>
