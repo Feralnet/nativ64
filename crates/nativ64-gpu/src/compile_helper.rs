@@ -125,15 +125,19 @@ pub fn decode_request(b: &[u8]) -> Result<Request, String> {
     }
     let (sampler_bytes, body) = rest.split_at(ns * SAMPLER_BYTES);
     let samplers = sampler_bytes
-        .chunks_exact(SAMPLER_BYTES)
-        .map(decode_sampler)
+        .as_chunks::<SAMPLER_BYTES>()
+        .0
+        .iter()
+        .map(|c| decode_sampler(c))
         .collect();
     if body.len() / 4 < n {
         return Err("short words".into());
     }
     let words = body[..n * 4]
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
         .collect();
     Ok(Request {
         vendor,

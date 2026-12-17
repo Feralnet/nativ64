@@ -648,7 +648,7 @@ mod tests {
                 detile(&l, 0, sub, 0, &tiled, &mut whole, (row, slice)).unwrap();
                 for z in 0..depth {
                     let mut one = vec![0u8; slice];
-                    detile_slice(&l, 0, sub, 0, &tiled, &mut one, row, z as u32).unwrap();
+                    detile_slice(&l, 0, sub, 0, &tiled, &mut one, row, z).unwrap();
                     assert_eq!(
                         one,
                         whole[z as usize * slice..(z as usize + 1) * slice],

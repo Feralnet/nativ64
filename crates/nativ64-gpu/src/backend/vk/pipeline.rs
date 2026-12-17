@@ -696,8 +696,8 @@ fn helper_sidecar() -> &'static Mutex<(HashSet<u64>, Option<std::path::PathBuf>)
         let mut set = HashSet::default();
         if let Some(f) = &file {
             if let Ok(data) = std::fs::read(f) {
-                for c in data.chunks_exact(8) {
-                    set.insert(u64::from_le_bytes(c.try_into().unwrap()));
+                for c in data.as_chunks::<8>().0 {
+                    set.insert(u64::from_le_bytes(*c));
                 }
             }
         }
@@ -803,6 +803,8 @@ fn compile_slow(job: &Slow) -> Result<vk::Pipeline, String> {
 /// child's cache blob (a driver cache hit costs no JIT and no host memory); any helper
 /// failure falls back to the in-process compile. The static samplers of the layout's set 1
 /// are passed to the child so that it builds the same descriptor layout.
+// 8 args: the compile inputs are all needed here and grouping them would not read better at the call site.
+#[allow(clippy::too_many_arguments)]
 fn compile_compute(
     d: &ash::Device,
     cache: vk::PipelineCache,
@@ -4045,7 +4047,7 @@ mod driver_cap_tests {
     #[test]
     fn amd_caps_the_module_words_below_the_default() {
         assert_eq!(cap_of_vendor(0x1002), AMD_MODULE_WORDS);
-        assert!(AMD_MODULE_WORDS < MAX_MODULE_WORDS);
+        const { assert!(AMD_MODULE_WORDS < MAX_MODULE_WORDS) };
         assert_eq!(cap_of_vendor(0x10de), MAX_MODULE_WORDS);
     }
 
