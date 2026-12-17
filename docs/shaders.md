@@ -2245,19 +2245,25 @@ it says otherwise.
      translated **on the CPU** into a device address, never in the shader: root CBV / SRV /
      UAV pairs written into `user_data`, `table_base[n]`, view record addresses, vertex and
      index buffer bindings. `GpuMemory` (backend) keeps imported `HostBuffer`s by host range;
-     `translate(va) -> Option<(vk::Buffer, offset, device address)>` finds the import holding
-     `va`, else imports the committed run around it (`api_ms_win_core_memory::query`: the
-     run of committed pages of that allocation, rounded to the import alignment), else
-     fails (logged once per allocation; the draw is skipped). Memory outside the table that
+     `translate(va, len) -> Option<(vk::Buffer, offset, device address)>` finds the import
+     holding the access, else imports a window (8 MiB; 256 KiB over pool memory) of the
+     committed run around it (`committed_span`: the committed pages of its allocation, carried
+     on into the allocations that follow it as far as the access runs, so one import may cover
+     several), else fails (logged once; the draw is skipped). Only a **declared** length
+     crosses into the next allocation (a view, a descriptor heap, a pointer's size): the 1 MiB
+     a root descriptor asks for (`translate_span`) is our estimate and stops at the end of its
+     own, so that freeing a neighbour does not drop its import. Memory outside the table that
      a shader reads: our own descriptor heaps, which become page-aligned and page-rounded
      allocations listed by `descriptor.rs` (`heap_ranges()`). Lifetime: the memory table
      and `xmem` (alias / unmap of physical pages) record every range they decommit,
      release or remap (`take_gpu_changes() -> Vec<(usize, usize)>`, cheap when empty); at the
      start of each `execute` the backend drops the imports overlapping a changed range (the
-     queue is idle between submits: every `ExecuteCommandLists` waits). Imports never
-     overlap: a miss whose range overlaps imports imports their union (clipped to the
-     committed run, at most 128 MiB; ranges that only touch stay apart), so that two ranges
-     across a window's end do not evict each other; the replaced imports live until the
+     queue is idle between submits: every `ExecuteCommandLists` waits), the whole import when
+     any of its allocations changes. Imports never overlap: a miss whose range overlaps
+     imports imports their union (clipped to the committed memory they lie in; at most
+     128 MiB, past which the new range replaces them, unless it or one of them is longer than
+     that by itself; ranges that only touch stay apart), so that two ranges across a window's
+     end do not evict each other; the replaced imports live until the
      submission is done. A device address
      must fit 48 bits (a Built V# keeps 16 high bits): checked at import. The base is sign-extended
      from bit 47 when a V# is built, as the hardware does: RADV places its addresses in the upper

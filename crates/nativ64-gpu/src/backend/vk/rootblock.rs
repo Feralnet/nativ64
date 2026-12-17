@@ -152,8 +152,9 @@ pub enum FillError {
 /// the address and no size, a shader reaches the buffer through an unbounded V#, and the pages
 /// the title never wrote stay out of an import (`gpumem.rs` `resident_extent`): without a span a
 /// buffer only the GPU writes would be imported for the one page the address names, and a
-/// shader writing past it would fault the GPU.
-pub const ROOT_DESCRIPTOR_SPAN: u64 = 1 << 20;
+/// shader writing past it would fault the GPU. It is an estimate, marked as such: it never
+/// carries the import into the next allocation.
+pub const ROOT_DESCRIPTOR_SPAN: u64 = super::gpumem::ESTIMATE | 1 << 20;
 
 #[cfg(test)]
 thread_local! {

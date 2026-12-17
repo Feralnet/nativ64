@@ -110,6 +110,9 @@ const WINDOW: usize = 8 << 20;
 /// Window over pool-backed (shared) memory: the driver pins, and so populates, all of an import,
 /// and the title commits big pools it touches sparsely, so those imports stay small.
 const POOL_WINDOW: usize = 256 << 10;
+/// Marks a length asked of `translate_span` as an estimate, not one the title declared: only a
+/// declared one carries the import into the next allocations.
+pub const ESTIMATE: u64 = 1 << 63;
 
 /// Where a title address lives on the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,8 +186,8 @@ fn union(
     }
 }
 
-/// A window a miss imports, with the aligned run it lies in (windows of different runs never
-/// merge).
+/// A window a miss imports, with the aligned run it lies in (an access into the next
+/// allocation makes it longer, see `run_around`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Need {
     start: usize,
@@ -199,18 +202,20 @@ fn bounds(va: u64, len: u64) -> Option<(usize, usize)> {
     Some((at, end))
 }
 
-/// The imports covering `needs`: per run, windows that overlap merge, and windows that touch
-/// merge while the result stays within `cap` bytes.
+/// The imports covering `needs`: windows that overlap merge, and windows of overlapping runs
+/// that touch merge while the result stays within `cap` bytes.
 fn coalesce(mut needs: Vec<Need>, cap: usize) -> Vec<(usize, usize)> {
-    needs.sort_unstable_by_key(|n| (n.run, n.start, n.end));
+    needs.sort_unstable_by_key(|n| (n.start, n.end));
     let mut out: Vec<Need> = Vec::new();
     for n in needs {
         if let Some(last) = out.last_mut() {
             let merged_end = last.end.max(n.end);
-            if last.run == n.run
-                && (n.start < last.end || (n.start == last.end && merged_end - last.start <= cap))
+            let same_memory = n.run.0 < last.run.1 && last.run.0 < n.run.1;
+            if n.start < last.end
+                || (n.start == last.end && same_memory && merged_end - last.start <= cap)
             {
                 last.end = merged_end;
+                last.run = (last.run.0.min(n.run.0), last.run.1.max(n.run.1));
                 continue;
             }
         }
@@ -677,10 +682,13 @@ impl<'g> GpuMemory<'g> {
         self.hit(at, end)
     }
 
-    /// The device side of the `span` bytes from title address `va`, for an address whose extent
-    /// the caller does not know (a root descriptor): as much of the span as the committed run
-    /// holds, at least the byte `va` itself.
+    /// The device side of the `span` bytes from title address `va`: as much of them as the
+    /// committed memory holds, at least the byte `va` itself. A declared `span` goes on into the
+    /// adjacent allocations; one marked `ESTIMATE` (a root descriptor, of unknown extent) stops
+    /// at the end of `va`'s own, or it would pin its neighbours and go when one is freed.
     pub fn translate_span(&mut self, va: u64, span: u64) -> Option<Mapped> {
+        let estimate = span & ESTIMATE != 0;
+        let span = span & !ESTIMATE;
         let (at, end) = bounds(va, span)?;
         if span <= 1 {
             return self.translate(va, 1);
@@ -708,7 +716,8 @@ impl<'g> GpuMemory<'g> {
             return Some(m);
         }
         let align = self.gpu.import_alignment().max(1);
-        let room = self.run_around(at, end).map_or(1, |(_, run_end)| {
+        let upto = if estimate { at.saturating_add(1) } else { end };
+        let room = self.run_around(at, upto).map_or(1, |(_, run_end)| {
             (run_end / align * align).saturating_sub(at)
         });
         let room = cut_around(&self.cuts, at, (at, at.saturating_add(room))).1 - at;
@@ -1774,6 +1783,59 @@ mod tests {
             ]
         );
         assert!(coalesce(Vec::new(), w).is_empty());
+    }
+
+    #[test]
+    fn an_estimated_root_span_stays_in_its_allocation() {
+        use crate::backend::vk::rootblock::ROOT_DESCRIPTOR_SPAN;
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut m = GpuMemory::new(&g);
+        let a = table::alloc(0, 0x40000, RESERVE, RW, None).unwrap();
+        table::release(a).unwrap();
+        let b = a + 0x20000;
+        table::alloc(a, 0x20000, RESERVE | COMMIT, RW, None).unwrap();
+        table::alloc(b, 0x20000, RESERVE | COMMIT, RW, None).unwrap();
+        touch(a, 0x20000);
+        touch(b, 0x20000);
+        m.sync();
+        let at = a as u64 + 0x100;
+        // nobody said the buffer is that long: the neighbour stays out
+        m.translate_span(at, ROOT_DESCRIPTOR_SPAN).unwrap();
+        assert_eq!(m.reach(at), 0x20000 - 0x100);
+        // so freeing the neighbour leaves the import
+        table::release(b).unwrap();
+        m.sync();
+        assert_eq!(m.imports(), 1);
+        // a declared length (a descriptor heap, a pointer's size) does cross
+        table::alloc(b, 0x20000, RESERVE | COMMIT, RW, None).unwrap();
+        touch(b, 0x20000);
+        m.sync();
+        m.translate_span(at, 0x30000).unwrap();
+        assert!(m.reach(at) >= 0x30000);
+        drop(m);
+        table::release(a).unwrap();
+        table::release(b).unwrap();
+    }
+
+    #[test]
+    fn overlapping_windows_of_different_runs_merge() {
+        let need = |start, end, run| Need { start, end, run };
+        // the second access ran into the next allocation, so its run is longer
+        let needs = vec![
+            need(0, 100, (0, 1000)),
+            need(50, 200, (0, 2000)),
+            need(900, 1000, (0, 1000)),
+            // touching, in the next allocation alone: apart
+            need(1000, 1100, (1000, 2000)),
+        ];
+        assert_eq!(
+            coalesce(needs, 1 << 20),
+            vec![(0, 200), (900, 1000), (1000, 1100)]
+        );
+        // whatever the order of the runs, and past the cap
+        let needs = vec![need(0, 100, (0, 2000)), need(50, 200, (0, 1000))];
+        assert_eq!(coalesce(needs, 10), vec![(0, 200)]);
     }
 
     #[test]
