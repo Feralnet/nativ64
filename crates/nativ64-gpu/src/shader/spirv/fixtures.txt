@@ -3167,3 +3167,23 @@ ff000c4a64000000	v_add_nc_u32 v6, 100, v0
 050061d702000100	v_writelane_b32 v5, s2, 0
 040060d705010100	v_readlane_b32 s4, v5, 0
 ff0e0e4a64000000	v_add_nc_u32 v7, 100, v7
+c13d8abe	s_or_saveexec_b32 s10, -1
+010001d5800c2a00	v_cndmask_b32_e64 v1, 0, v6, s10
+020001d580122a00	v_cndmask_b32_e64 v2, 0, v9, s10
+e902067e01c154de	v_mov_b32_dpp v3, v1 dpp8:[1,0,3,2,5,4,7,6]
+e902087e02c154de	v_mov_b32_dpp v4, v2 dpp8:[1,0,3,2,5,4,7,6]
+016a0fd703030200	v_add_co_u32 v1, vcc_lo, v3, v1
+04050450	v_add_co_ci_u32 v2, vcc_lo, v4, v2, vcc_lo
+e902067e01126093	v_mov_b32_dpp v3, v1 dpp8:[2,2,0,0,6,6,4,4]
+e902087e02126093	v_mov_b32_dpp v4, v2 dpp8:[2,2,0,0,6,6,4,4]
+e902067e01240900	v_mov_b32_dpp v3, v1 dpp8:[4,4,4,4,0,0,0,0]
+e902087e02240900	v_mov_b32_dpp v4, v2 dpp8:[4,4,4,4,0,0,0,0]
+fa02067e014009ff	v_mov_b32_dpp v3, v1 row_mirror row_mask:0xf bank_mask:0xf bound_ctrl:1
+fa02087e024009ff	v_mov_b32_dpp v4, v2 row_mirror row_mask:0xf bank_mask:0xf bound_ctrl:1
+030078d701010102	v_permlanex16_b32 v3, v1, 0, 0
+040078d702010102	v_permlanex16_b32 v4, v2, 0, 0
+020060d701010100	v_readlane_b32 s2, v1, 0
+030060d702010100	v_readlane_b32 s3, v2, 0
+0202127e	v_mov_b32 v9, s2
+0302127e	v_mov_b32 v9, s3
+ff000c4a00000020	v_add_nc_u32 v6, 0x20000000, v0

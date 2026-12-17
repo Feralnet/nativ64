@@ -550,12 +550,22 @@ fn section(
                 skipped.push(idx);
                 continue;
             }
+            // the high dword of a 64-bit sum: the simulation does not model it, so the
+            // section holds only where nothing reads it
+            if name == "v_add_co_ci_u32" && i.instr.dpp.is_none() {
+                sim.st.insert(dst.1, out);
+                skipped.push(idx);
+                continue;
+            }
             // no half selection: the halves added are the low ones
             if name == "v_add_f16" && (i.instr.mods.opsel != 0 || i.instr.mods.opsel_hi != 0) {
                 return None;
             }
             let op = if name == "v_mov_b32" || name == "v_mov_b32_e32" {
                 None
+            } else if name == "v_add_co_u32" {
+                // the low dword of a 64-bit sum is the 32-bit sum of the low dwords
+                Some(WaveOp::IAdd)
             } else {
                 Some(WaveOp::of(name)?)
             };
@@ -604,15 +614,22 @@ fn section(
     for &idx in &skipped {
         let i = &insts[idx];
         let v = i.dsts.first()?.1;
-        let outside: Vec<(BlockId, usize)> = reads
-            .get(&v)
-            .map(|r| {
-                r.iter()
-                    .filter(|x| !inside(x) && !only_old_value(f, reads, spans, v, x))
-                    .copied()
-                    .collect()
-            })
-            .unwrap_or_default();
+        let read_outside = |v: Val| -> Vec<(BlockId, usize)> {
+            reads
+                .get(&v)
+                .map(|r| {
+                    r.iter()
+                        .filter(|x| !inside(x) && !only_old_value(f, reads, spans, v, x))
+                        .copied()
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        // a carry is never rebuilt: the instruction is dropped or writes its sum alone
+        if i.dsts.iter().skip(1).any(|d| !read_outside(d.1).is_empty()) {
+            return None;
+        }
+        let outside = read_outside(v);
         let u = if !outside.is_empty() {
             let (op, scan, leaf) =
                 classify(&sim.st[&v], sim.full()).or_else(|| reduced_lanes(&sim, v, &outside))?;

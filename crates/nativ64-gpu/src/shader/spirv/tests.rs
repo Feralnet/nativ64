@@ -10213,6 +10213,81 @@ pub(crate) mod stage {
         }
     }
 
+    /// The compiler's wave32 sum of a 64-bit value whose low dword is `0x2000_0000 + lane`:
+    /// pairs of `v_add_co_u32`/`v_add_co_ci_u32` over DPP8, DPP16 and `v_permlanex16`.
+    /// `read` puts one dword of the total (s2 low, s3 high) in v9.
+    fn cs_wave_sum_u64(read: &str) -> ParsedShader {
+        let mut lines = CS_BUFFER.to_vec();
+        lines.extend([
+            "v_add_nc_u32 v6, 0x20000000, v0",
+            "v_mov_b32 v9, 7",
+            "s_or_saveexec_b32 s10, -1",
+            "v_cndmask_b32_e64 v1, 0, v6, s10",
+            "v_cndmask_b32_e64 v2, 0, v9, s10",
+        ]);
+        for ctrl in [
+            "dpp8:[1,0,3,2,5,4,7,6]",
+            "dpp8:[2,2,0,0,6,6,4,4]",
+            "dpp8:[4,4,4,4,0,0,0,0]",
+            "row_mirror row_mask:0xf bank_mask:0xf bound_ctrl:1",
+        ] {
+            for (dst, src) in [("v3", "v1"), ("v4", "v2")] {
+                let line = format!("v_mov_b32_dpp {dst}, {src} {ctrl}");
+                lines.push(Box::leak(line.into_boxed_str()));
+            }
+            lines.extend([
+                "v_add_co_u32 v1, vcc_lo, v3, v1",
+                "v_add_co_ci_u32 v2, vcc_lo, v4, v2, vcc_lo",
+            ]);
+        }
+        lines.extend([
+            "v_permlanex16_b32 v3, v1, 0, 0",
+            "v_permlanex16_b32 v4, v2, 0, 0",
+            "v_add_co_u32 v1, vcc_lo, v3, v1",
+            "v_add_co_ci_u32 v2, vcc_lo, v4, v2, vcc_lo",
+            "v_readlane_b32 s2, v1, 0",
+            "v_readlane_b32 s3, v2, 0",
+            "s_mov_b32 exec_lo, s10",
+        ]);
+        let read: &str = read;
+        lines.push(Box::leak(read.to_string().into_boxed_str()));
+        lines.extend([
+            "v_lshlrev_b32 v1, 2, v0",
+            "buffer_store_dword v9, v1, s[12:15], 0 offen",
+        ]);
+        let mut c = CsSpec::new(4 << 1, [32, 1, 1]);
+        c.flags = 0xa0020;
+        cs_blob(&lines, &c)
+    }
+
+    /// ISA: the low dword of the 64-bit total is the sum of the low dwords modulo 2^32:
+    /// `32 * 0x2000_0000 + 496` leaves 496 in every lane.
+    #[test]
+    fn the_low_dword_of_a_wave_sum_of_64_bits_runs_on_the_gpu() {
+        let p = cs_wave_sum_u64("v_mov_b32 v9, s2");
+        let t = io::translate_stage(&p, &[], None, 32).unwrap_or_else(|e| panic!("{e}"));
+        validate(&t.words);
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if g.subgroups.full_size(32).is_err() {
+            return;
+        }
+        let out = g.run_stage_full(&t.words, [1, 1, 1], 32, 32).unwrap();
+        for (lane, got) in out.iter().enumerate() {
+            assert_eq!(*got, 496, "lane {lane}");
+        }
+    }
+
+    /// The carries are not rebuilt: a program that reads the high dword is refused.
+    #[test]
+    fn the_high_dword_of_a_wave_sum_of_64_bits_is_refused() {
+        let p = cs_wave_sum_u64("v_mov_b32 v9, s3");
+        match io::translate_stage(&p, &[], None, 32) {
+            Err(e) => assert!(e.to_string().contains("cross-lane use by"), "{e}"),
+            Ok(t) => panic!("accepted ({} words)", t.words.len()),
+        }
+    }
+
     #[test]
     fn a_quad_swizzle_keeps_a_derivative_branch_subgroup_wide() {
         use crate::shader::spirv::Host;
