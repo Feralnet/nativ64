@@ -540,6 +540,9 @@ X8 mappings, transfer-function selection, sampled sRGB views and numeric V# swiz
   (premultiplied alpha, as the display and an independent compositor blend), each sampled
   linearly in its source window, into an `rgba8` image the size of the largest window; the
   swapchain blit and the frame dump take that image. Planes past the second are ignored.
+  The swapchain is opaque, so the alpha of plane 0 and of the composed image is not on screen;
+  titles leave per-pixel data there (a radial two-bit mask was seen), so the dumps of the frame
+  and of plane 0 are written opaque. Overlay planes (`_p1`) keep their alpha.
 
 ### CopyPageMappingsBatchX (queue slot 31, +0xf8)
 

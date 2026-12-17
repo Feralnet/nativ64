@@ -60,6 +60,19 @@ pub fn rgba8(rb: &Readback) -> Option<Vec<u8>> {
     }
 }
 
+/// Make a dumped picture opaque unless it is an overlay (`_p1` and up, whose alpha blends it
+/// over the plane below). The display ignores the alpha of plane 0 and of the composed frame
+/// (opaque swapchain), but titles leave per-pixel data there: a viewer that honours it shows
+/// black shapes that are not on screen.
+fn force_opaque(rgba: &mut [u8], suffix: &str) {
+    if matches!(suffix, "" | "_p0") {
+        rgba.as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .for_each(|p| p[3] = 255);
+    }
+}
+
 /// An IEEE half as an f32.
 fn f16_to_f32(h: u16) -> f32 {
     let (sign, exp, man) = ((h >> 15) as u32, ((h >> 10) & 31) as i32, (h & 1023) as f32);
@@ -447,10 +460,11 @@ impl<'g> VkBackend<'g> {
     }
 
     pub(super) fn write_dump(&self, rb: &Readback, dir: &Path, suffix: &str) {
-        let Some(rgba) = rgba8(rb) else {
+        let Some(mut rgba) = rgba8(rb) else {
             log_once(format!("the dump does not convert {:?}", rb.format));
             return;
         };
+        force_opaque(&mut rgba, suffix);
         let (rgba, w, h) = downscale(rgba, rb.width, rb.height, 1080);
         eprintln!(
             "dump frame {}{suffix}: {:?} {}x{} hash {:016x}",
@@ -480,6 +494,18 @@ mod tests {
         assert_eq!(downscale(rgba.clone(), w, h, 4).1, w);
         // The first output pixel averages indices 0, 1, 8, 9.
         assert_eq!(out[0], 4);
+    }
+
+    #[test]
+    fn frame_and_base_plane_dumps_are_opaque_overlays_keep_alpha() {
+        for suffix in ["", "_p0"] {
+            let mut px = [10, 20, 30, 0, 40, 50, 60, 85];
+            force_opaque(&mut px, suffix);
+            assert_eq!(px, [10, 20, 30, 255, 40, 50, 60, 255], "{suffix:?}");
+        }
+        let mut px = [10, 20, 30, 0];
+        force_opaque(&mut px, "_p1");
+        assert_eq!(px, [10, 20, 30, 0]);
     }
 
     #[test]
