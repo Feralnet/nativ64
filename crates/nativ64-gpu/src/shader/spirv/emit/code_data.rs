@@ -1273,12 +1273,8 @@ fn unread(
         .entry((block, index))
         .or_insert_with(|| exec_src(f, inst(block, index)));
     // the values that may hold a discarded lane, with the writes that covered some
-    let first = match stale {
-        // past a phi where its mask can be computed again, the first write covers nothing
-        Some(_) => produced.into_iter().collect(),
-        None => Vec::new(),
-    };
-    let always = produced.filter(|_| stale.is_none());
+    // its own lanes first: past a phi where its mask can be computed again, they are unknown
+    let first = produced.into_iter().collect();
     let mut pending: Vec<(Val, Vec<Exec>)> = vec![(v, first)];
     let mut queued: HashSet<(Val, Vec<Exec>)> = HashSet::default();
     queued.insert(pending[0].clone());
@@ -1315,8 +1311,8 @@ fn unread(
                         *lineages_built += 1;
                         lineage(f, read)
                     });
-                    if !(stale.is_none() && ex.within(produced))
-                        && !covers.iter().chain(&always).any(|&c| {
+                    if produced.is_some()
+                        && !covers.iter().any(|&c| {
                             ex.within(Some(c))
                                 || read.is_some_and(|e| {
                                     *within.entry((e, c)).or_insert_with(|| {
@@ -3291,6 +3287,35 @@ mod tests {
             .unwrap();
         let before = (Src::Val(held.dst), Src::Const(u32::MAX));
         assert!(!lanes_within(&f, before, turn, &mut Vec::new()));
+    }
+
+    #[test]
+    fn discard_old_refuses_a_read_past_a_mask_the_loop_computes_again() {
+        // v1 is written under each turn's mask, and the next turn reads it under its own
+        // before the write: lanes the first turn left out are read
+        let turn = [
+            "v_cmp_gt_u32 vcc_lo, s10, v2",
+            "s_and_saveexec_b32 s13, vcc_lo",
+            "v_mov_b32 v3, v1",
+            "v_mov_b32 v1, s8",
+            "s_mov_b32 exec_lo, s13",
+            "s_add_i32 s10, s10, 1",
+            "s_cmp_eq_u32 s10, 2",
+        ];
+        let written = |lines: &[&str]| {
+            let f = pc_func32(lines, &[], 1);
+            let v = f
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .filter(|i| i.instr.name() == "v_mov_b32" && i.dsts[0].0 == Reg::V(1))
+                .map(|i| i.dsts[0].1)
+                .next()
+                .unwrap();
+            discard_old_with(&f, &mut ExecMemo::default())[v.0 as usize]
+        };
+        assert!(written(&turn));
+        assert!(!written(&[&turn[..], &["s_cbranch_scc0 -8"]].concat()));
     }
 
     #[test]

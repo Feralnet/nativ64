@@ -3231,3 +3231,4 @@ f7ff84bf	s_cbranch_scc0 -9
 0a040c56	v_fmac_f32 v6, s10, v2
 0603147e	v_mov_b32 v10, v6
 0b04a87d	v_cmpx_gt_u32 s11, v2
+f8ff84bf	s_cbranch_scc0 -8
