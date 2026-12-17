@@ -23,7 +23,7 @@
 //! never set fails the draw (`FillError::Memory`: a shader would read at address 0).
 
 use crate::d3d12::command::Command;
-use crate::d3d12::descriptor::{step as heap_step, DescriptorHeapData};
+use crate::d3d12::descriptor::DescriptorHeapData;
 use crate::shader::native::RootLayout;
 use crate::shader::resource::{PointerForm, RootPointer};
 use crate::xobj::XObject;
@@ -140,8 +140,7 @@ impl RootArgs {
                         1 => self.sampler_heap = d.start,
                         _ => continue,
                     }
-                    let size = heap_step(d.desc.kind) * u64::from(d.desc.count);
-                    self.heaps.push((d.start, d.start + size));
+                    self.heaps.push((d.start, d.start + d.size()));
                 }
             }
             Command::RootSignature { .. }
@@ -479,7 +478,7 @@ mod tests {
             0,
             at as u32,
             (at >> 32) as u32,
-            count * 32,
+            count.max(1) * 32,
             0,
         ];
         let mut heap = std::ptr::null_mut();
@@ -542,6 +541,33 @@ mod tests {
         assert!(heap_reach >= SIZE, "{heap_reach:#x} of {SIZE:#x}");
         assert!(table_reach >= SIZE - 0x40, "{table_reach:#x}");
         drop(m);
+        // SAFETY: the object made above, last reference.
+        unsafe { XObject::<DescriptorHeapData>::release(heap) };
+        table::release(at).unwrap();
+    }
+
+    /// A heap of no descriptor holds one everywhere: the sweep, the root block and residency.
+    #[test]
+    fn an_empty_heap_has_one_descriptor_everywhere() {
+        use nativ64::api_ms_win_core_memory as table;
+        let _changes = super::super::tests::gpu_changes_lock();
+        let at = table::alloc(
+            0,
+            0x10000,
+            table::MEM_RESERVE | table::MEM_COMMIT,
+            0x04,
+            None,
+        )
+        .unwrap();
+        let heap = placed_view_heap(at, 0);
+        let mut args = RootArgs::default();
+        args.apply(&Command::Heaps(vec![heap as usize]));
+        let range = (at as u64, at as u64 + 32);
+        assert_eq!(args.heaps, [range]);
+        assert_eq!(
+            super::super::residency::heaps_of(&[heap as usize]),
+            [super::super::residency::Heap::new(at as u64, 1)]
+        );
         // SAFETY: the object made above, last reference.
         unsafe { XObject::<DescriptorHeapData>::release(heap) };
         table::release(at).unwrap();

@@ -113,6 +113,18 @@ pub struct DescriptorHeapData {
     restored_range: Option<(u64, u64)>,
 }
 
+impl DescriptorHeapData {
+    /// The bytes of its descriptors, from `start` (see [`heap_size`]).
+    pub(crate) fn size(&self) -> u64 {
+        heap_size(&self.desc)
+    }
+}
+
+/// The bytes of a heap made from `desc`: one descriptor at least, as its memory is reserved.
+fn heap_size(desc: &HeapDesc) -> u64 {
+    step(desc.kind) * u64::from(desc.count.max(1))
+}
+
 // SAFETY: the raw pointer is memory this object owns.
 unsafe impl Send for DescriptorHeapData {}
 
@@ -142,7 +154,7 @@ pub unsafe extern "win64" fn create_descriptor_heap(
     if step == 0 {
         return E_INVALIDARG;
     }
-    let size = step * u64::from(plain.count.max(1));
+    let size = heap_size(&plain);
     // Read only as a hint: a title passing the plain description has its own data after it.
     let placement = desc.add(1).cast::<Placement>().read_unaligned();
     let placed = placement.address != 0 && placement.size == size;
@@ -198,7 +210,7 @@ pub fn snapshot_heap(obj: usize) -> Option<HeapCapture> {
     let memory = match (&d.memory, d.restored_range) {
         (Some(m), _) => (m.at as u64, m.layout.size() as u64),
         (None, Some(range)) => range,
-        (None, None) => (d.start, step(d.desc.kind) * u64::from(d.desc.count.max(1))),
+        (None, None) => (d.start, d.size()),
     };
     Some(HeapCapture {
         obj,
@@ -224,7 +236,7 @@ pub unsafe fn restore_heap(c: &HeapCapture) -> *mut c_void {
     if !XObject::<DescriptorHeapData>::placeable(c.obj) {
         return std::ptr::null_mut();
     }
-    let size = step(c.desc.kind) * u64::from(c.desc.count.max(1));
+    let size = heap_size(&c.desc);
     if c.desc.kind <= 1 {
         VIEWS.add_heap(root(c.desc.kind, c.start, size, false));
     }
@@ -270,7 +282,7 @@ impl Drop for DescriptorHeapData {
         // The console fields sit at `+8` of the object (see `ResourceData`'s destructor).
         LIVE_HEAPS.remove((self as *mut Self as usize).wrapping_sub(8));
         if self.desc.kind <= 1 {
-            let size = step(self.desc.kind) * u64::from(self.desc.count.max(1));
+            let size = self.size();
             VIEWS.remove_heap(root(
                 self.desc.kind,
                 self.start,

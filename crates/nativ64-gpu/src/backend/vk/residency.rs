@@ -194,7 +194,7 @@ pub(super) fn heaps_of(heaps: &[usize]) -> Vec<Heap> {
         if d.desc.kind == 0 && d.start != 0 {
             v.push(Heap {
                 start: d.start,
-                end: d.start + u64::from(d.desc.count) * VIEW_SLOT,
+                end: d.start + d.size(),
             });
         }
     }
