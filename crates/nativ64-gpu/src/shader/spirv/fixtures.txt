@@ -3188,3 +3188,12 @@ fa02087e024009ff	v_mov_b32_dpp v4, v2 row_mirror row_mask:0xf bank_mask:0xf boun
 0302127e	v_mov_b32 v9, s3
 ff000c4a00000020	v_add_nc_u32 v6, 0x20000000, v0
 8800827d	v_cmp_lt_u32 vcc_lo, 8, v0
+0a0060d706030002	v_readlane_b32 s10, v6, s1
+0203127e	v_mov_b32 v9, v2
+460120f400000014	s_buffer_load_dword s5, s[12:15], s10
+462000f4000000fa	s_buffer_load_dword s1, s[12:15], 0
+a102087e	v_mov_b32 v4, 33
+1400c4d488000202	[w64] v_cmp_gt_u32 s[20:21], 8, v0
+142490be	[w64] s_and_saveexec_b64 s[16:17], s[20:21]
+050061d702020102	v_writelane_b32 v5, s2, 1
+050060d705030102	v_readlane_b32 s5, v5, 1

@@ -638,8 +638,11 @@ operations in `spirv/emit.rs` and `spirv/emit/stage.rs`):
   index, the three that number host lanes stay refused. A spill slot may hold a lane mask (the
   lane's bit); each `v_readlane` takes the kind of the writes it can see, so a compiler may
   reuse a lane for both kinds (a read that may see both refuses the VGPR). `v_movrels` lists
-  every VGPR above its base as read; that does not disqualify a slot which `v_readlane` reads
-  back, since only an index outside its array (undefined in the source) can reach it.
+  every VGPR above its base as read, and the array's length is not encoded: a slot above the
+  base stays a slot only if `v_readlane` reads it back, and either a VGPR between the two is
+  never written, which ends the array, or it is read at two lanes or more, as a spill VGPR
+  holding several scalars is. This assumes an indexed array has no element that no instruction
+  writes, and none that the program reads by lane at two lanes.
 - **Reductions read at one lane**. A wave64 reduction ends with the halves combined in the upper
   lanes only (`v_readlane` of lane 0, then `v_or_b32 v, s, v`), and the program reads lane 63 once
   EXEC is back. The section is accepted when every read outside it is a `v_readlane` at a constant
@@ -2947,10 +2950,12 @@ called for compute programs that contain an implicit-derivative sample): every
 invocation of the host subgroup takes it on `any(bit)`, which is exactly the
 console's EXEC branch semantics, so every member of a quad reaches the sample
 while the result write stays under `active`. Each host subgroup decides alone, so
-no exchange between the halves of a wave64 is needed. A mask built by a compare inside the
-region is the lanes' own bits once no lane-wise branch is left in it, and a lane read at a scalar
-index is accepted when the subgroup is the wave. When a region has such an
-instruction, the branch stays a lane branch and the sample is refused. An EXEC
+no exchange between the halves of a wave64 is needed. When a region has such an
+instruction, the branch stays a lane branch and the sample is refused. Two
+cross-lane uses are accepted: a lane read at a scalar index when the subgroup is
+the wave, and a first lane or a count of a mask built by a compare inside the
+region, once no branch in it lets an invocation skip a compare its console wave
+runs (a lane branch, or a `Quad` one on a subgroup smaller than the wave). An EXEC
 test (`s_cbranch_execz/execnz`) is promoted on any host subgroup: the
 invocations it leaves out have no console EXEC bit and run nothing in the region.
 A VCC or SCC test reads `any(bit)` of the whole console wave, so on a host

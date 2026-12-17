@@ -2092,8 +2092,10 @@ pub(super) fn slot_vgprs(
     let (mut good, mut bad) = (HashSet::default(), HashSet::default());
     // (vgpr, lane, the value read, the result) of each `v_readlane` of a candidate
     let mut reads: Vec<(u16, u8, Val, Val)> = Vec::new();
-    // the VGPRs a relative read (`v_movrels`) can reach above its base
-    let mut reached: HashSet<u16> = HashSet::default();
+    // (base, vgpr) of each VGPR a relative read (`v_movrels`) can reach above its base, and
+    // the VGPRs that are entry values or written by any instruction
+    let mut reached: Vec<(u16, u16)> = Vec::new();
+    let mut written: HashSet<u16> = HashSet::default();
     let vgpr = |r: Reg| match r {
         Reg::V(k) => Some(k),
         _ => None,
@@ -2105,10 +2107,12 @@ pub(super) fn slot_vgprs(
     };
     for &(r, _) in &f.args {
         bad.extend(vgpr(r));
+        written.extend(vgpr(r));
     }
     for (b, blk) in f.blocks.iter().enumerate() {
         for (k, inst) in blk.insts.iter().enumerate() {
             let n = inst.instr.name();
+            written.extend(inst.dsts.iter().filter_map(|d| vgpr(d.0)));
             // the temporaries of a whole-wave section: `slot_kinds` refuses a slot read that
             // can see one
             if spans
@@ -2149,8 +2153,7 @@ pub(super) fn slot_vgprs(
             }
             bad.extend(inst.dsts.iter().filter_map(|d| vgpr(d.0)));
             // `v_movrels v, v[base]` reads `v[base + M0]`: the IR lists every VGPR above the
-            // base. A source array never holds a spill slot, so a slot is only reached by an
-            // index out of the array's bounds, where the program's value is undefined.
+            // base, so whether a slot among them is in the array is decided below.
             let base = (n == "v_movrels_b32")
                 .then(|| match inst.srcs.first().and_then(|w| w.first()) {
                     Some(Src::Val(x)) => vgpr(reg_of(x)),
@@ -2160,7 +2163,7 @@ pub(super) fn slot_vgprs(
             for k in inst.imps.iter().filter_map(|d| vgpr(d.0)) {
                 let old_dst = inst.dsts.iter().any(|d| vgpr(d.0) == Some(k));
                 if !old_dst && base.is_some_and(|b| k > b) {
-                    reached.insert(k);
+                    reached.extend(base.map(|b| (b, k)));
                 } else {
                     bad.insert(k);
                 }
@@ -2172,13 +2175,17 @@ pub(super) fn slot_vgprs(
             }
         }
     }
-    // a slot a relative read reaches must be read back as one (`v_readlane`): what is only
-    // written by lane and then read relatively is no spill
-    bad.extend(
-        reached
-            .into_iter()
-            .filter(|k| !reads.iter().any(|r| r.0 == *k)),
-    );
+    // The array's length is not encoded. A slot above the base is taken to be outside it only
+    // if it is read back as a slot (`v_readlane`) and either some VGPR between the two is
+    // never written (the array ends there) or it is read at two lanes or more, as a spill
+    // VGPR holding several scalars is. Otherwise it may be an element.
+    bad.extend(reached.into_iter().filter_map(|(base, k)| {
+        let mut lanes = reads.iter().filter(|r| r.0 == k).map(|r| r.1);
+        let outside = lanes.next().is_some_and(|first| {
+            lanes.any(|l| l != first) || (base + 1..k).any(|j| !written.contains(&j))
+        });
+        (!outside).then_some(k)
+    }));
     let mut masks = Vec::new();
     for (k, lane, from, result) in reads {
         match slot_kinds(f, m, from, lane) {

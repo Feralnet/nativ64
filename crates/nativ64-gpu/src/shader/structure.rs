@@ -1221,7 +1221,10 @@ fn compared_in(f: &Func, whole: &HashSet<BlockId>, v: Val) -> bool {
 /// before the region: a value defined outside `region`, or one a scalar instruction (run by
 /// every invocation, never selected by a guard) or a join computes from such values. A vector
 /// write in the region keeps the old value in the lanes the guard turns off, so it is not,
-/// unless a scalar `and` with a mask bounded by EXEC clears those lanes (`active_exact`).
+/// unless a scalar `and` with a mask bounded by EXEC clears those lanes (`active_exact`). A
+/// `v_cmp` writes 0 there instead: its mask is one when no branch of the region lets an
+/// invocation skip a compare its console wave runs (a `Lane` branch, or a `Quad` one that
+/// part of a wave decides alone).
 fn own_bit(f: &Func, s: &Structured, region: &[BlockId], v: Val, seen: &mut Vec<Val>) -> bool {
     if seen.contains(&v) {
         return true;
@@ -1247,11 +1250,13 @@ fn own_bit(f: &Func, s: &Structured, region: &[BlockId], v: Val, seen: &mut Vec<
             if is_vector(&i.instr) {
                 // A compare writes the invocation's own bit (0 where EXEC leaves it out, the
                 // guard of a vector instruction), so its mask is made of the lanes' own bits
-                // once every invocation runs it: no lane-wise branch is left in the region.
+                // once every invocation runs it where the console wave does.
                 return i.instr.name().starts_with("v_cmp")
-                    && !region
-                        .iter()
-                        .any(|&b| matches!(s.branches.get(b), Some(Some(BranchKind::Lane(_)))));
+                    && !region.iter().any(|&b| match s.branches.get(b) {
+                        Some(Some(BranchKind::Lane(_))) => true,
+                        Some(Some(BranchKind::Quad(_))) => !s.subgroup_is_wave,
+                        _ => false,
+                    });
             }
             let all = i
                 .srcs
@@ -1852,7 +1857,7 @@ fn uniform_test(f: &Func, s: &Structured, d: BlockId, tested: &[Val]) -> bool {
 }
 
 /// The first scalar memory read of `region` whose address depends on a cross-lane read
-/// (`v_readfirstlane`, a waterfall, a first set bit), as `name at +offset`.
+/// (`v_readfirstlane`, a waterfall, a first set bit, a lane read at a scalar index), as `name at +offset`.
 ///
 /// A `BranchKind::Enter` region also runs in the console waves that skipped it, whose EXEC is
 /// empty: such a read then takes a stale register, and the scalar load, which runs in every
@@ -1879,6 +1884,7 @@ fn cross_lane_address(f: &Func, s: &Structured, region: &[BlockId]) -> Option<St
                             | LaneUse::Waterfall
                             | LaneUse::FirstSet
                             | LaneUse::ReadHostLane
+                            | LaneUse::ReadLaneDyn
                     )
                 );
                 if i.instr.enc == Enc::Smem && hit(i.srcs.iter().flatten(), &tainted) {
@@ -1936,6 +1942,7 @@ pub fn subgroup_branches(f: &Func, s: &mut Structured, l: &WideLaunch) {
     }
     let single = l.group_lanes.is_some_and(|n| n <= l.wave.min(l.subgroup));
     let exact = l.subgroup == l.wave;
+    s.subgroup_is_wave = exact;
     let none = HashSet::default();
     let pdom = post_idoms(f);
     let mut any = false;
@@ -2681,6 +2688,9 @@ pub struct Structured {
     /// The workgroup is one console wave and one host subgroup: a `Quad` branch is then
     /// taken by the whole group at once.
     pub single_group: bool,
+    /// The host subgroup is the console wave, so a `Quad` branch decides as the console does
+    /// (`subgroup_branches` fills it).
+    pub subgroup_is_wave: bool,
 }
 
 /// Structures `f`: the first error is a cross-lane use (until the wave chunk), then a
@@ -2738,6 +2748,7 @@ pub fn structure_with(f: &Func, allow_cross_lane: bool) -> Result<Structured, St
         quad_blockers: HashMap::default(),
         wide_region: HashSet::default(),
         single_group: false,
+        subgroup_is_wave: false,
     })
 }
 

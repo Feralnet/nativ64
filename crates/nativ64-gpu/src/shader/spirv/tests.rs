@@ -10213,10 +10213,47 @@ pub(crate) mod stage {
         }
     }
 
+    /// With v4 written, no VGPR separates the slot v5 from the array the relative read
+    /// indexes from v2: v5 may be its element, so it is no slot. Read at a second lane it is
+    /// a spill VGPR, and stays one.
+    #[test]
+    fn a_slot_a_relative_read_may_index_is_refused() {
+        let mut lines = CS_BUFFER.to_vec();
+        lines.extend([
+            "v_lshlrev_b32 v1, 2, v0",
+            "v_cmp_gt_u32 s2, 8, v0",
+            "v_writelane_b32 v5, s2, 0",
+            "v_mov_b32 v2, 11",
+            "v_mov_b32 v3, 22",
+            "v_mov_b32 v4, 33",
+            "s_mov_b32 m0, 1",
+            "v_movrels_b32 v7, v2",
+            "v_readlane_b32 s4, v5, 0",
+            "s_and_saveexec_b32 s20, s4",
+            "v_add_nc_u32 v7, 100, v7",
+            "s_mov_b32 exec_lo, s20",
+            "buffer_store_dword v7, v1, s[12:15], 0 offen",
+        ]);
+        let mut c = CsSpec::new(4 << 1, [32, 1, 1]);
+        c.flags = 0xa0020;
+        let mut spill = lines.clone();
+        let at = CS_BUFFER.len() + 2;
+        spill.insert(at + 1, "v_writelane_b32 v5, s2, 1");
+        spill.insert(spill.len() - 1, "v_readlane_b32 s5, v5, 1");
+        if let Err(e) = io::translate_stage(&cs_blob(&spill, &c), &[], None, 32) {
+            panic!("{e}");
+        }
+        match io::translate_stage(&cs_blob(&lines, &c), &[], None, 32) {
+            Err(e) => assert!(e.to_string().contains("v_writelane"), "{e}"),
+            Ok(t) => panic!("accepted ({} words)", t.words.len()),
+        }
+    }
+
     /// The compiler's wave32 sum of a 64-bit value whose low dword is `0x2000_0000 + lane`:
     /// pairs of `v_add_co_u32`/`v_add_co_ci_u32` over DPP8, DPP16 and `v_permlanex16`.
-    /// `read` puts one dword of the total (s2 low, s3 high) in v9.
-    fn cs_wave_sum_u64(read: &str) -> ParsedShader {
+    /// `inside` ends the whole-wave section; `read` puts one dword of the total (s2 low, s3
+    /// high) in v9.
+    fn cs_wave_sum_u64(inside: &[&'static str], read: &str) -> ParsedShader {
         let mut lines = CS_BUFFER.to_vec();
         lines.extend([
             "v_add_nc_u32 v6, 0x20000000, v0",
@@ -10247,8 +10284,9 @@ pub(crate) mod stage {
             "v_add_co_ci_u32 v2, vcc_lo, v4, v2, vcc_lo",
             "v_readlane_b32 s2, v1, 0",
             "v_readlane_b32 s3, v2, 0",
-            "s_mov_b32 exec_lo, s10",
         ]);
+        lines.extend(inside);
+        lines.push("s_mov_b32 exec_lo, s10");
         let read: &str = read;
         lines.push(Box::leak(read.to_string().into_boxed_str()));
         lines.extend([
@@ -10264,7 +10302,7 @@ pub(crate) mod stage {
     /// `32 * 0x2000_0000 + 496` leaves 496 in every lane.
     #[test]
     fn the_low_dword_of_a_wave_sum_of_64_bits_runs_on_the_gpu() {
-        let p = cs_wave_sum_u64("v_mov_b32 v9, s2");
+        let p = cs_wave_sum_u64(&[], "v_mov_b32 v9, s2");
         let t = io::translate_stage(&p, &[], None, 32).unwrap_or_else(|e| panic!("{e}"));
         validate(&t.words);
         let Some(g) = device() else { return };
@@ -10281,9 +10319,81 @@ pub(crate) mod stage {
     /// The carries are not rebuilt: a program that reads the high dword is refused.
     #[test]
     fn the_high_dword_of_a_wave_sum_of_64_bits_is_refused() {
-        let p = cs_wave_sum_u64("v_mov_b32 v9, s3");
+        let p = cs_wave_sum_u64(&[], "v_mov_b32 v9, s3");
         match io::translate_stage(&p, &[], None, 32) {
             Err(e) => assert!(e.to_string().contains("cross-lane use by"), "{e}"),
+            Ok(t) => panic!("accepted ({} words)", t.words.len()),
+        }
+    }
+
+    /// A carry read inside the section, by an instruction that takes nothing else of it: the
+    /// add that makes the carry is dropped, so the program is refused.
+    #[test]
+    fn a_carry_of_a_wave_sum_read_in_its_section_is_refused() {
+        let p = cs_wave_sum_u64(&["v_cndmask_b32_e64 v2, 0, 1, vcc_lo"], "v_mov_b32 v9, v2");
+        match io::translate_stage(&p, &[], None, 32) {
+            Err(e) => assert!(e.to_string().contains("cross-lane use by"), "{e}"),
+            Ok(t) => panic!("accepted ({} words)", t.words.len()),
+        }
+    }
+
+    /// A group of two waves enters the region everywhere for its barrier: the wave that
+    /// skipped it would load from an address read in a lane of a stale register.
+    #[test]
+    fn a_load_at_a_dynamic_lane_read_is_refused_in_an_entered_region() {
+        let mut lines = CS_BUFFER.to_vec();
+        lines.extend([
+            "v_lshlrev_b32 v1, 2, v0",
+            "v_add_nc_u32 v6, 100, v0",
+            "s_buffer_load_dword s1, s[12:15], 0",
+            "s_mov_b32 s20, exec_lo",
+            "v_cmpx_gt_u32 20, v0",
+            "s_cbranch_execz 8",
+            "v_readlane_b32 s10, v6, s1",
+            "s_barrier",
+            "s_buffer_load_dword s5, s[12:15], s10",
+            "v_mov_b32 v9, s5",
+            "buffer_store_dword v9, v1, s[12:15], 0 offen",
+            "s_mov_b32 exec_lo, s20",
+        ]);
+        let mut c = CsSpec::new(4 << 1, [64, 1, 1]);
+        c.flags = 0xa0020;
+        match io::translate_stage(&cs_blob(&lines, &c), &[], None, 32) {
+            Err(e) => assert!(e.to_string().contains("from a cross-lane read"), "{e}"),
+            Ok(t) => panic!("accepted ({} words)", t.words.len()),
+        }
+    }
+
+    /// Half a wave64 with no lane in the inner branch skips its compare and keeps the old
+    /// mask, where the console writes 0. The group of two waves enters the outer region for
+    /// its barrier, so the count of that mask keeps the region a lane branch. The shared
+    /// memory write rules out running the waves one after the other instead.
+    #[test]
+    fn a_count_of_a_mask_half_a_wave_may_skip_is_refused() {
+        let mut lines = TEX_CONST_SAMPLER.to_vec();
+        lines.extend([
+            "v_cvt_f32_u32 v2, v0",
+            "v_mov_b32 v3, 0",
+            "v_mov_b32 v1, 0",
+            "[w64] v_cmp_lt_u32 vcc, 5, v0",
+            "[w64] s_and_saveexec_b64 s[10:11], vcc",
+            "[w64] s_cbranch_execz 12",
+            "s_barrier",
+            "[w64] v_cmp_gt_u32 s[20:21], 8, v0",
+            "[w64] s_and_saveexec_b64 s[16:17], s[20:21]",
+            "s_cbranch_execz 3",
+            SAMPLE_2D,
+            "[w64] v_cmp_eq_u32 vcc, 0, v0",
+            "[w64] s_mov_b64 exec, s[16:17]",
+            "[w64] s_bcnt1_i32_b64 s20, vcc",
+            "ds_write_b32 v1, v2",
+            "[w64] s_mov_b64 exec, s[10:11]",
+        ]);
+        let mut c = CsSpec::new(10 << 1, [8, 8, 2]);
+        c.table = Some(8);
+        c.lds = 1;
+        match io::translate_stage(&cs_blob(&lines, &c), &[], None, 32) {
+            Err(e) => assert!(e.to_string().contains("a lane count of a mask"), "{e}"),
             Ok(t) => panic!("accepted ({} words)", t.words.len()),
         }
     }

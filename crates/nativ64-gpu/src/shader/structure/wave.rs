@@ -165,6 +165,14 @@ impl Sim<'_> {
             .any(|s| matches!(s, Src::Val(v) if self.st.contains_key(v)))
     }
 
+    /// The carry of a dropped addition is not written: an instruction of the section that
+    /// reads it touches the state, with a value nothing rebuilds.
+    fn drop_carry(&mut self, i: &Inst) {
+        for &(_, v) in i.dsts.iter().skip(1) {
+            self.st.insert(v, vec![Sym::Unknown; self.n]);
+        }
+    }
+
     /// The EXEC mask an instruction runs under, as lane bits.
     fn exec_of(&self, i: &Inst) -> Option<u64> {
         let get = |r: Reg| match i.imps.iter().find(|(x, _)| *x == r)?.1 {
@@ -554,6 +562,7 @@ fn section(
             // section holds only where nothing reads it
             if name == "v_add_co_ci_u32" && i.instr.dpp.is_none() {
                 sim.st.insert(dst.1, out);
+                sim.drop_carry(i);
                 skipped.push(idx);
                 continue;
             }
@@ -606,6 +615,7 @@ fn section(
             }
         }
         sim.st.insert(dst.1, out);
+        sim.drop_carry(i);
         skipped.push(idx);
     }
     // what the rest of the program reads of the section
