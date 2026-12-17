@@ -62,7 +62,9 @@ own implementation in `crates/nativ64-gpu/src/texture/` and `xg_xs.rs`.
   smallest mips) at offset 0 of the slice, then mips from smallest to largest, mip 0 last.
   Tail rules (first tail mip, max mips in tail, position of each tail mip) as in addrlib's
   `GetMaxNumMipsInTail` / `GetMipTailDim`; single-mip textures have no tail. Array slices
-  follow each other at the slice size.
+  follow each other at the slice size. For a thick 3D texture with several depth slabs,
+  the per-mip `offset` reported in the layout is the offset inside one slab (addrlib's
+  `macroBlockOffset`); slab n starts n mip chains further.
 - **Formats**: element size and block-compressed (BC: 4 × 4 texels in 8 or 16 bytes) per DXGI
   format, plus console-only formats 118-120 (UNVERIFIED, from memory of the GDK header: 118 D16_UNORM_S8_UINT, 119 R16_UNORM_X8_TYPELESS, 120 X16_TYPELESS_G8_UINT) and 116, 117, 189-191 (to fill as the title uses them).
   Depth + stencil formats have two planes (depth, then stencil aligned to its plane alignment).

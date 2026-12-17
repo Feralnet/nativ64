@@ -924,6 +924,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn thick_3d_reports_per_slab_mip_offsets() {
+        // 64 x 64 x 32 RGBA8 in 64KB_S, 7 mips: two depth slabs of 16 slices, each storing
+        // the tail block, then mip 1 (1 block), then mip 0 (4 blocks). The reported mip
+        // offset is the one inside a single slab (addrlib's macroBlockOffset), not
+        // level-by-level over the whole volume.
+        let mut d = desc(64, 64, 32, 7, 28, 0x100 | 9, 0);
+        d.dimension = 4;
+        let c = make(&d);
+        unsafe {
+            let mip_off: unsafe extern "win64" fn(This, u32, u32) -> u64 = method(c, 5);
+            let get: unsafe extern "win64" fn(This, *mut LayoutOut) -> HRESULT = method(c, 2);
+            let mut out: LayoutOut = std::mem::zeroed();
+            assert_eq!(get(c, &mut out), S_OK);
+            let p = &out.plane[0];
+            assert_eq!(p.mips[1].offset, 65_536);
+            assert_eq!(p.mips[0].offset, 2 * 65_536);
+            assert_eq!(mip_off(c, 0, 1), 65_536);
+            assert_eq!(mip_off(c, 0, 0), 2 * 65_536);
+            let release: unsafe extern "win64" fn(This) -> u32 = method(c, 1);
+            assert_eq!(release(c), 0);
+        }
+    }
+
     fn m_pitch(l: &Layout) -> u32 {
         l.planes[0].mips[0].pitch
     }
