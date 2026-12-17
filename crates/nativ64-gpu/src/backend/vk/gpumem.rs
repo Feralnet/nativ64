@@ -3,8 +3,8 @@
 //! vertex and index bindings) device addresses translated **on the CPU**.
 //!
 //! `GpuMemory` keeps the imports by host range. A miss imports the run of committed pages the
-//! memory table reports around the address (`nativ64::api_ms_win_core_memory::committed_run`),
-//! or the memory of a descriptor heap that owns its own (`descriptor::heap_ranges`); anything
+//! memory table reports around the address (`nativ64::api_ms_win_core_memory::committed_run`,
+//! carried into the adjacent allocations an access runs into: `committed_span`), or the memory of a descriptor heap that owns its own (`descriptor::heap_ranges`); anything
 //! else (an address outside both, a page that is not committed) does not translate, and the
 //! caller skips the draw. The ranges the table or a heap records as changed
 //! (`take_gpu_changes`) drop the imports overlapping them at the start of each submission:
@@ -161,10 +161,11 @@ const MERGE_CAP: usize = WINDOW;
 const UNION_CAP: usize = 128 << 20;
 
 /// What to import for `start..end`, which overlaps the imports `olds`: the union of them all,
-/// each old one clipped to `run` (the committed memory around `start` now: an import must only
+/// each old one clipped to `run` (the committed memory they lie in now: an import must only
 /// cover mapped memory, and an old one may reach past it until the next `sync` drops it), or
-/// `start..end` alone when that spans more than `cap` bytes. Imports are disjoint, so the union
-/// overlaps no import beyond `olds`.
+/// `start..end` alone when that spans more than `cap` bytes. The cap does not apply when one of
+/// them is longer than it by itself (one view can be): it would be imported again each time the
+/// other replaced it. Imports are disjoint, so the union overlaps no import beyond `olds`.
 fn union(
     (start, end): (usize, usize),
     olds: &[(usize, usize)],
@@ -174,7 +175,8 @@ fn union(
     let (lo, hi) = olds.iter().fold((start, end), |(lo, hi), &(a, b)| {
         (lo.min(a.max(run.0)), hi.max(b.min(run.1)))
     });
-    if hi - lo <= cap {
+    let long = end - start > cap || olds.iter().any(|&(a, b)| b - a > cap);
+    if hi - lo <= cap || long {
         (lo, hi)
     } else {
         (start, end)
@@ -967,7 +969,14 @@ impl<'g> GpuMemory<'g> {
             return (start, end);
         }
         let upto = olds.iter().fold(end, |m, &(_, b)| m.max(b));
-        let Some((a, b)) = self.run_around(start, upto) else {
+        // the run from the lowest start, so that an import over two allocations is not clipped
+        // to the one the new range starts in; the run around `start` when there is a hole
+        let low = olds.iter().fold(start, |m, &(a, _)| m.min(a));
+        let Some((a, b)) = self
+            .run_around(low, upto)
+            .filter(|&(_, b)| b >= end)
+            .or_else(|| self.run_around(start, upto))
+        else {
             return (start, end);
         };
         let align = self.gpu.import_alignment().max(1);
@@ -1180,6 +1189,78 @@ mod tests {
         drop(m);
         table::release(a).unwrap();
         table::release(b).unwrap();
+    }
+
+    #[test]
+    fn an_access_in_the_next_allocation_keeps_the_spanning_import_whole() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut m = GpuMemory::new(&g);
+        let a = table::alloc(0, 0x40000, RESERVE, RW, None).unwrap();
+        table::release(a).unwrap();
+        let b = a + 0x20000;
+        table::alloc(a, 0x20000, RESERVE | COMMIT, RW, None).unwrap();
+        table::alloc(b, 0x20000, RESERVE | COMMIT, RW, None).unwrap();
+        // the pages past the spanning access are not resident yet, so it ends the import
+        touch(a, 0x20000);
+        touch(b, 0x11000);
+        m.translate(a as u64 + 0x100, 0x30000).unwrap();
+        // past its end, from the second allocation
+        m.translate((b + 0x10000) as u64, 0x8000).unwrap();
+        assert_eq!(m.imports(), 1);
+        assert!(m.reach(a as u64 + 0x100) >= 0x30000);
+        drop(m);
+        table::release(a).unwrap();
+        table::release(b).unwrap();
+    }
+
+    #[test]
+    fn a_spanning_import_goes_when_either_allocation_is_freed_or_decommitted() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        for second in [false, true] {
+            for decommit in [false, true] {
+                let mut m = GpuMemory::new(&g);
+                let a = table::alloc(0, 0x40000, RESERVE, RW, None).unwrap();
+                table::release(a).unwrap();
+                let b = a + 0x20000;
+                table::alloc(a, 0x20000, RESERVE | COMMIT, RW, None).unwrap();
+                table::alloc(b, 0x20000, RESERVE | COMMIT, RW, None).unwrap();
+                touch(a, 0x20000);
+                touch(b, 0x20000);
+                m.sync();
+                m.translate(a as u64 + 0x100, 0x30000).unwrap();
+                let (gone, kept) = if second { (b, a) } else { (a, b) };
+                if decommit {
+                    table::free(gone, 0x20000, table::MEM_DECOMMIT).unwrap();
+                } else {
+                    table::release(gone).unwrap();
+                }
+                assert!(m.sync());
+                assert_eq!(m.imports(), 0, "second {second} decommit {decommit}");
+                assert!(m.dropped().iter().any(|&(s, e)| s <= a + 0x100 && b < e));
+                // the view over both no longer translates, the half that stays does
+                assert!(m.translate(a as u64 + 0x100, 0x30000).is_none());
+                assert!(m.translate(kept as u64 + 0x100, 16).is_some());
+                drop(m);
+                table::release(kept).unwrap();
+                if decommit {
+                    table::release(gone).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_union_past_the_cap_still_takes_in_a_range_longer_than_the_cap() {
+        let run = (0, 1000);
+        // an import longer than the cap, overlapped by a window past its end: one import of
+        // both, or each access would replace the other's import for good
+        assert_eq!(union((180, 220), &[(0, 200)], run, 100), (0, 220));
+        // and the long range arriving over a window
+        assert_eq!(union((0, 200), &[(180, 220)], run, 100), (0, 220));
+        // short ranges are still bounded by the cap
+        assert_eq!(union((90, 150), &[(0, 100)], run, 100), (90, 150));
     }
 
     #[test]
