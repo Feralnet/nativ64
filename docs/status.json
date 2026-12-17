@@ -1,7 +1,7 @@
 {
   "title": "nativ64 pipeline status",
   "date": "2026-12-17",
-  "revision": "d27c5184",
+  "revision": "045667a6",
   "stages": [
     {
       "title": "Game code",
@@ -32,7 +32,7 @@
         },
         {
           "label": "mesh",
-          "done": 6591,
+          "done": 6627,
           "total": 6685
         },
         {
@@ -42,16 +42,16 @@
         },
         {
           "label": "vertex",
-          "done": 1158,
+          "done": 1160,
           "total": 1162
         }
       ],
       "total": {
         "label": "all programs",
-        "done": 18755,
+        "done": 18793,
         "total": 19101
       },
-      "note": "Corpus measured at d27c5184"
+      "note": "Corpus measured at 045667a6"
     },
     {
       "title": "GPU backend test suite",

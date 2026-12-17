@@ -90,9 +90,9 @@ respond to input. State on 2026-12-17, ray tracing off:
   little of some descriptor heaps and buffers; that is fixed.
 - **Colours are right on NVIDIA cards.** A driver bug around some shader function calls gave
   every surface a colour cast; the translator no longer emits these calls.
-- **What is still wrong**, and being worked on: interiors far too dark (indirect light), some
-  objects and skinned meshes missing, block artefacts from a tiled pass, temporal trails, some
-  materials drawn black.
+- **What is still wrong**, and being worked on: block artefacts in the sky, some
+  objects and skinned meshes missing, temporal trails, some materials drawn black. Interiors are
+  nearly black without ray tracing, which supplies their indirect light.
 - **Stability and speed.** An assert that stopped some runs came from very long frames; the
   performance counter is now paced through them. 3D scenes run at less than one frame per
   second on an RTX 2070: a correct picture comes first, speed after. `NATIV64_OVERLAY=1` shows
@@ -111,9 +111,9 @@ How it is built:
   commands replayed on **Vulkan 1.3** (own backend, no vkd3d), with a Wayland swapchain
   ([`docs/gpu.md`](docs/gpu.md)); its test suite is at **1,459 passing, 0 failing**.
 - **Own shader translator.** RDNA2 (GFX10) programs become SPIR-V, including compute, mesh,
-  pixel and vertex stages. At `d27c5184` (subgroup 32), **18,755 of 19,101 programs (98.2%)**
-  translate and pass `spirv-val`: **2,576 of 2,734 compute, 6,591 of 6,685 mesh, 8,430 of
-  8,520 pixel and 1,158 of 1,162 vertex** ([details](docs/shaders.md#reported-corpus-snapshot)).
+  pixel and vertex stages. At `045667a6` (subgroup 32), **18,793 of 19,101 programs (98.4%)**
+  translate and pass `spirv-val`: **2,576 of 2,734 compute, 6,627 of 6,685 mesh, 8,430 of
+  8,520 pixel and 1,160 of 1,162 vertex** ([details](docs/shaders.md#reported-corpus-snapshot)).
   Passing `spirv-val` is not proof of correct rendering.
 - **Memory budget.** At **1080p**, the goal is **under 10 GB RAM and 4 GB VRAM**; runs are
   capped at 10 GB of RAM.
