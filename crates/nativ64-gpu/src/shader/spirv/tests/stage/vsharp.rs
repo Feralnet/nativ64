@@ -526,6 +526,33 @@ fn waterfall_sampler(guarded: bool) -> ParsedShader {
 /// `computed` writes numbers in the registers first (so the join has a computed input);
 /// `read` reads one of them as a number after the join.
 fn waterfall_sampler_with(guarded: bool, computed: bool, read: bool) -> ParsedShader {
+    waterfall_sampler_after(guarded, computed, read, &[])
+}
+
+/// The copy of the sampler in a lane branch, then another lane branch that builds a new word 0
+/// from the sampler's, read as a number after the loop.
+fn waterfall_sampler_modified() -> ParsedShader {
+    waterfall_sampler_after(
+        true,
+        true,
+        true,
+        &[
+            "[w64] v_cmp_lt_f32 vcc, 0.5, v2",
+            "[w64] s_and_saveexec_b64 s[46:47], vcc",
+            "[w64] s_cbranch_execz 1",
+            "v_add_f32 v10, v2, v10",
+            "[w64] s_or_b64 exec, exec, s[46:47]",
+        ],
+    )
+}
+
+/// `waterfall_sampler_with`, `after` run between the copy and the loop.
+fn waterfall_sampler_after(
+    guarded: bool,
+    computed: bool,
+    read: bool,
+    after: &[&str],
+) -> ParsedShader {
     let mut lines: Vec<String> = [
         "s_mov_b32 s9, 0",
         "s_load_dwordx8 s[16:23], s[8:9], 0x20",
@@ -557,6 +584,7 @@ fn waterfall_sampler_with(guarded: bool, computed: bool, read: bool) -> ParsedSh
     if guarded {
         lines.push("[w64] s_or_b64 exec, exec, s[46:47]".into());
     }
+    lines.extend(after.iter().map(|l| l.to_string()));
     lines.push("[w64] s_mov_b64 s[44:45], exec".into());
     let start = lines.len();
     for k in 0..4 {
@@ -603,9 +631,33 @@ fn a_sampler_joined_with_computed_numbers_indexes_the_null_view_in_their_lanes()
     assert!(!t.words.is_empty());
 }
 
+/// Whether the module has the index variable of v10 (an `OpName`).
+fn has_shadow(words: &[u32]) -> bool {
+    let mut name = b"v10_index".to_vec();
+    name.resize((name.len() / 4 + 1) * 4, 0);
+    let name: Vec<u32> = name
+        .chunks(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    insts(words)
+        .iter()
+        .any(|(op, o)| *op == 5 && o.get(1..) == Some(name.as_slice()))
+}
+
 #[test]
-fn a_sampler_joined_with_computed_numbers_that_are_read_as_numbers_is_refused() {
-    let (chunk, op) = refused(&waterfall_sampler_with(true, true, true));
+fn a_sampler_joined_with_computed_numbers_that_are_read_as_numbers_has_its_own_index() {
+    // v10 keeps the number for the read after the join; the sample takes its index from a
+    // variable beside it
+    let t = translate_full(&waterfall_sampler_with(true, true, true), None);
+    assert!(has_shadow(&t.words));
+    // a sampler no number is read from needs none
+    let t = translate_full(&waterfall_sampler_with(true, true, false), None);
+    assert!(!has_shadow(&t.words));
+}
+
+#[test]
+fn a_sampler_built_from_a_loaded_one_is_refused() {
+    let (chunk, op) = refused(&waterfall_sampler_modified());
     assert_eq!(chunk, 9);
     assert!(op.contains("neither constant nor loaded"), "{op}");
 }

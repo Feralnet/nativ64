@@ -825,6 +825,9 @@ struct Tr<'a> {
     /// Uniform console-wave scheduler, private to each participating invocation.
     cooperative_wave: Option<u32>,
     extra_iface: Vec<u32>,
+    /// The index shadows of registers (`Analysis::shadow_registers`), by register and whether
+    /// it is the upper half's.
+    shadows: HashMap<(Reg, bool), u32>,
     /// Read-only native constant arrays, shared by loads of the same byte range.
     code_arrays: HashMap<(u32, u32), u32>,
     code_values: code_data::CodeValues,
@@ -1222,6 +1225,7 @@ fn build_once<'a>(
         wave_lanes: lanes,
         cooperative_wave,
         extra_iface: Vec::new(),
+        shadows: HashMap::default(),
         code_arrays: HashMap::default(),
         code_values,
         code_vars: HashMap::default(),
@@ -1517,12 +1521,15 @@ impl Tr<'_> {
             .iter()
             .map(|i| if self.runs_per_half(i) { 2 } else { 1 })
             .collect();
+        // the shadow writes of the instruction before, made once it has written
+        let mut shadowed = Vec::new();
         for (k, i, half) in blk
             .insts
             .iter()
             .enumerate()
             .flat_map(|(k, i)| (0..halves[k]).map(move |half| (k, i, half)))
         {
+            self.shadow_after(std::mem::take(&mut shadowed))?;
             self.half = half;
             self.per_half = halves[k] == 2;
             self.g.check_size(self.host.max_module_words)?;
@@ -1532,6 +1539,7 @@ impl Tr<'_> {
             if let Some(s) = self.stage.as_mut() {
                 s.note(&i.instr);
             }
+            shadowed = self.shadow_before(b, k, i)?;
             // Multi-wave cooperation excludes all LDS and device-memory writes. These
             // rendezvous carry no observable communication; outputs rendezvous in the
             // mesh wrapper after every console wave has completed.
@@ -2262,6 +2270,7 @@ impl Tr<'_> {
                 self.write(*reg, *val, o)?;
             }
         }
+        self.shadow_after(shadowed)?;
         self.half = 0;
         self.per_half = false;
         if let Term::Branch { op, cond, .. } = &blk.term {
@@ -2284,11 +2293,13 @@ impl Tr<'_> {
                     if self.zero_phi_edge(b, phi.dst) {
                         let zero = Opd::V(self.g.k(0));
                         self.write_both(phi.reg, phi.dst, zero)?;
+                        self.shadow_clear(phi.reg);
                         continue;
                     }
                     if matches!(s, Src::Const(_)) {
                         let o = self.read(*s)?;
                         self.write_both(phi.reg, phi.dst, o)?;
+                        self.shadow_clear(phi.reg);
                     }
                 }
             }
@@ -2569,11 +2580,30 @@ impl Tr<'_> {
         src: Src,
         pred: impl Fn(&mut Self) -> R<Option<u32>>,
     ) -> R<u32> {
+        self.paired_first(|t, half| t.half_value(src, half), pred)
+    }
+
+    /// `paired_first_lane` of the shadow of register `from`.
+    fn paired_first_shadow(&mut self, b: usize, k: usize, i: &Inst, from: Reg) -> R<u32> {
+        let read = |t: &mut Self, half| {
+            t.on_half(half, |t| {
+                let (var, tu) = (t.shadow_var(from), t.g.t_u32());
+                Ok(t.g.load(tu, var))
+            })
+        };
+        self.paired_first(read, |t| t.exec_pred_as(b, k, i, true))
+    }
+
+    fn paired_first(
+        &mut self,
+        read: impl Fn(&mut Self, u32) -> R<u32>,
+        pred: impl Fn(&mut Self) -> R<Option<u32>>,
+    ) -> R<u32> {
         let mut lane = [0; 2];
         let mut any = [0; 2];
         let mut value = [0; 2];
         for half in 0..2 {
-            let x = self.half_value(src, half)?;
+            let x = read(self, half)?;
             let e = self.on_half(half, &pred)?;
             let e = e.unwrap_or_else(|| self.g.kb(true));
             let word = self.subgroup_word(e);

@@ -3122,6 +3122,45 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_sampler_in_a_register_read_as_a_number_samples_and_keeps_the_number() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        // as `heap_samplers_clamp_and_wrap`: (1.0, 0.5) is red wrapped, green clamped
+        let d = desc(8, 8, 1, 28, 0, 0);
+        let tex = resource_at(
+            tiled_memory(&d, |_, _, x, _| {
+                if x < 4 {
+                    vec![255, 0, 0, 255]
+                } else {
+                    vec![0, 255, 0, 255]
+                }
+            }),
+            d,
+        );
+        let target = texture(16, 8, 28, TARGET);
+        let taken = sampling_pipeline(stage::draw_ps_sampling_through_a_reused_register(true));
+        for (mode, want) in [(1, [255, 0, 0, 255]), (3, [0, 255, 0, 255])] {
+            let t = table();
+            srv(tex, None, t + 0x20);
+            sampler(mode, t + 0x40);
+            b.execute(&[textured_draw(taken, rtv(target), t)]);
+            assert!(
+                all_pixels(&b.read_back(target).unwrap(), want),
+                "mode {mode}"
+            );
+        }
+        // no lane holds the sampler: every lane keeps its number, and the sample of the loop
+        // (its result unused) indexes no number
+        let none = sampling_pipeline(stage::draw_ps_sampling_through_a_reused_register(false));
+        let t = table();
+        srv(tex, None, t + 0x20);
+        sampler(1, t + 0x40);
+        b.execute(&[textured_draw(none, rtv(target), t)]);
+        assert!(all_pixels(&b.read_back(target).unwrap(), [0, 0, 64, 255]));
+    }
+
+    #[test]
     fn a_bc1_texture_and_a_placed_view_are_uploaded_and_sampled() {
         let _changes = crate::backend::vk::tests::gpu_changes_lock();
         let Some(g) = gpu_or_skip() else { return };

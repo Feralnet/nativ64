@@ -68,6 +68,13 @@ pub(in crate::shader::spirv) struct Analysis {
     /// only a descriptor operand reads, `(predecessor block, phi value)`: they are stored as 0
     /// (the null view), so no lane indexes a descriptor array with a computed number.
     zero_edges: HashSet<(usize, Val)>,
+    /// Sampler operands whose register is also read as a number: the sample takes its index
+    /// from the register's shadow (`sampler_shadows`).
+    shadow_samplers: HashSet<Val>,
+    /// The values on the way to those operands that carry a table index.
+    shadow_values: HashSet<Val>,
+    /// Their registers, each with a shadow that holds the index the register holds, else 0.
+    shadow_registers: HashSet<Reg>,
     /// Four-word table loads of a V# the program uses as numbers, proven by a buffer operand
     /// or an exact four-dword SRV/UAV used row. They yield the whole V# of the view record
     /// (base, stride, `num_records`, selectors, format)
@@ -516,6 +523,125 @@ fn index_closure(
         }
     }
     indices
+}
+
+/// The sampler operands `index_closure` could not prove because the register is read as a
+/// number too: the compiler keeps a sampler of the table in VGPRs that other lanes use for
+/// their own numbers, and a waterfall loop reads them. The raw register keeps what the program
+/// wrote; a shadow of it holds the table index where the register holds one and 0 elsewhere,
+/// and the sample reads the shadow, so no lane indexes the sampler array with a number.
+///
+/// A number read of the joined register reads the raw register: the computed number in its
+/// lanes. In a sampler's lanes it reads the index, where the console has a sampler word; no
+/// shader can observe one, so such a read is of a dead value (as for an image's, above).
+///
+/// Refused still (the operand is left unproved): no waterfall on the way, a number that
+/// reaches the operand without joining an index at a phi (a sampler the code builds), a number
+/// computed from the words of a sampler (a modified sampler), a way through spill slots.
+fn sampler_shadows(
+    f: &Func,
+    lanes: &HashMap<usize, LaneUse>,
+    flow: &HashMap<Val, Vec<Src>>,
+    slot_flow: &HashMap<Val, Vec<Src>>,
+    seeds: &HashSet<Val>,
+    roles: &HashMap<Val, u32>,
+    a: &mut Analysis,
+) {
+    let mut phis: HashMap<Val, Vec<Src>> = HashMap::default();
+    for p in f.blocks.iter().flat_map(|b| &b.phis) {
+        phis.insert(p.dst, p.args.iter().map(|(_, s)| *s).collect());
+    }
+    let all: HashSet<Val> = phis.keys().copied().collect();
+    let indices = index_closure(seeds, flow, &all);
+    // the words the sampler table loads read
+    let words: HashSet<Val> = a
+        .table_loads
+        .keys()
+        .map(|&(b, k)| &f.blocks[b].insts[k])
+        .filter(|i| roles.get(&i.dsts[0].1) == Some(&4))
+        .flat_map(|i| i.dsts.iter().map(|d| d.1))
+        .collect();
+    let operands = f.blocks.iter().flat_map(|b| &b.insts).filter_map(|i| {
+        let sampler = i.instr.enc == Enc::Mimg
+            && i.instr
+                .info
+                .slots
+                .contains(&crate::shader::gfx10::Slot::ImgSamp);
+        match i.srcs.last()?.first()? {
+            Src::Val(v) if sampler => Some(*v),
+            _ => None,
+        }
+    });
+    for operand in operands {
+        if a.loaded.contains(&operand) || !indices.contains(&operand) {
+            continue;
+        }
+        // (value, whether the way to it crossed a phi)
+        let mut work = vec![(operand, false)];
+        let mut seen = HashSet::default();
+        let (mut waterfall, mut proved) = (false, true);
+        while let Some((v, joined)) = work.pop() {
+            if !seen.insert((v, joined)) || seeds.contains(&v) {
+                continue;
+            }
+            let number = |v: Val| !indices.contains(&v) && !flow.contains_key(&v);
+            if slot_flow.contains_key(&v) {
+                proved = false;
+            } else if number(v) {
+                proved &= joined && !computed_from(f, v, &phis, &words);
+            } else {
+                waterfall |= def_inst(f, v).is_some_and(|i| {
+                    i.instr.name() == "v_readfirstlane_b32"
+                        && lanes.get(&i.instr.at) == Some(&LaneUse::Waterfall)
+                });
+                let joined = joined || phis.contains_key(&v);
+                work.extend(flow.get(&v).into_iter().flatten().filter_map(|s| match s {
+                    Src::Val(u) => Some((*u, joined)),
+                    _ => None,
+                }));
+            }
+        }
+        if !proved || !waterfall {
+            continue;
+        }
+        a.shadow_samplers.insert(operand);
+        for (v, _) in seen {
+            a.shadow_registers.insert(f.vals[v.0 as usize].reg);
+            if indices.contains(&v) {
+                a.shadow_values.insert(v);
+            }
+        }
+    }
+}
+
+/// Whether an instruction on the way to `v` reads one of `words` as a number.
+fn computed_from(f: &Func, v: Val, phis: &HashMap<Val, Vec<Src>>, words: &HashSet<Val>) -> bool {
+    let mut work = vec![v];
+    let mut seen = HashSet::default();
+    while let Some(v) = work.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        let read: Vec<&Src> = match def_inst(f, v) {
+            Some(i) => i
+                .srcs
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| !descriptor_operand(i, j, i.srcs.len()))
+                .flat_map(|(_, srcs)| srcs)
+                .collect(),
+            None => phis.get(&v).into_iter().flatten().collect(),
+        };
+        for s in read {
+            if let Src::Val(u) = s {
+                if words.contains(u) {
+                    return true;
+                }
+                work.push(*u);
+            }
+        }
+    }
+    false
 }
 
 /// Whether operand `j` of `i` (of `n`) is a place a descriptor goes.
@@ -1106,6 +1232,9 @@ pub(in crate::shader::spirv) fn analyze(
         loaded: HashSet::default(),
         numeric_loads: HashSet::default(),
         zero_edges: HashSet::default(),
+        shadow_samplers: HashSet::default(),
+        shadow_values: HashSet::default(),
+        shadow_registers: HashSet::default(),
         numeric_buffers: HashSet::default(),
         device_words: HashSet::default(),
         memory_addresses: false,
@@ -1419,6 +1548,7 @@ pub(in crate::shader::spirv) fn analyze(
             }
         }
     }
+    sampler_shadows(f, lanes, &flow, &slot_flow, &seeds, &roles, &mut a);
     // A table index may have several origins. Keep an exact table offset only when
     // all inputs agree; a cyclic or disagreeing origin can still use the run-time view.
     loop {
@@ -1595,6 +1725,10 @@ impl Res {
     }
 }
 
+/// A shadow variable to store once its instruction has written: the value, or `None` for the
+/// index the instruction writes in the register `Val` is in.
+pub(super) type ShadowWrite = (u32, Option<u32>, Val);
+
 /// A buffer: base address and size in bytes (both 64-bit), stride (32-bit).
 struct Buf {
     base: u32,
@@ -1631,6 +1765,110 @@ impl<'a> Tr<'a> {
     /// that joins it must not index with (`Analysis::zero_edges`).
     pub(super) fn zero_phi_edge(&mut self, pred: usize, dst: Val) -> bool {
         self.stage.is_some() && self.res().analysis.zero_edges.contains(&(pred, dst))
+    }
+
+    /// The shadow of `reg` in the half being emitted (`Analysis::shadow_registers`).
+    pub(super) fn shadow_var(&mut self, reg: Reg) -> u32 {
+        let high = self.half == 1 && matches!(reg, Reg::V(_));
+        if let Some(&v) = self.shadows.get(&(reg, high)) {
+            return v;
+        }
+        let tu = self.g.t_u32();
+        let p = self.g.t_ptr(StorageClass::Private, tu);
+        let zero = self.g.k(0);
+        let v = self.g.m.global_var(p, StorageClass::Private, Some(zero));
+        self.g
+            .m
+            .name(v, &format!("{reg}_index{}", if high { "_hi" } else { "" }));
+        self.extra_iface.push(v);
+        self.shadows.insert((reg, high), v);
+        v
+    }
+
+    /// A phi's number stored in `reg` on an edge: it is no table index.
+    pub(super) fn shadow_clear(&mut self, reg: Reg) {
+        if self.stage.is_none() || !self.res().analysis.shadow_registers.contains(&reg) {
+            return;
+        }
+        let zero = self.g.k(0);
+        for half in 0..if self.s.paired { 2 } else { 1 } {
+            self.half = half;
+            let var = self.shadow_var(reg);
+            self.g.store(var, zero);
+        }
+        self.half = 0;
+    }
+
+    /// What `i` does to the shadows, computed before it writes. A table load's index is the
+    /// register itself once written.
+    pub(super) fn shadow_before(&mut self, b: usize, k: usize, i: &Inst) -> R<Vec<ShadowWrite>> {
+        let mut out = Vec::new();
+        if self.stage.is_none() || self.res().analysis.shadow_registers.is_empty() {
+            return Ok(out);
+        }
+        for (j, &(reg, val)) in i.dsts.iter().enumerate() {
+            if !self.res().analysis.shadow_registers.contains(&reg) || self.s.masks.is_mask(val) {
+                continue;
+            }
+            let var = self.shadow_var(reg);
+            let load = self.res().analysis.table_loads.contains_key(&(b, k));
+            if load && self.res().analysis.shadow_values.contains(&val) {
+                out.push((var, None, val));
+                continue;
+            }
+            let from = match i.srcs.first().and_then(|s| s.get(j)) {
+                Some(&Src::Val(u)) if lane_copy(i, &self.s.masks.lanes) => {
+                    let from = self.f.vals[u.0 as usize].reg;
+                    (!self.s.masks.is_mask(u)
+                        && self.res().analysis.shadow_registers.contains(&from))
+                    .then_some(from)
+                }
+                _ => None,
+            };
+            let tu = self.g.t_u32();
+            let mut value = match from {
+                // a waterfall of a paired or cooperative program reads the first lane
+                Some(from) if i.instr.name() == "v_readfirstlane_b32" => {
+                    let var = self.shadow_var(from);
+                    if self.paired_lane_read(i) {
+                        self.paired_first_shadow(b, k, i, from)?
+                    } else if self.s.cooperative {
+                        let x = self.g.load(tu, var);
+                        let pred = self.exec_pred(b, k, i)?;
+                        self.cooperative_first(x, pred)?
+                    } else {
+                        self.g.load(tu, var)
+                    }
+                }
+                Some(from) => {
+                    let var = self.shadow_var(from);
+                    self.g.load(tu, var)
+                }
+                None => self.g.k(0),
+            };
+            if matches!(reg, Reg::V(_)) {
+                if let Some(active) = self.exec_pred(b, k, i)? {
+                    let old = self.g.load(tu, var);
+                    value = self.g.select(active, value, old);
+                }
+            }
+            out.push((var, Some(value), val));
+        }
+        Ok(out)
+    }
+
+    pub(super) fn shadow_after(&mut self, writes: Vec<ShadowWrite>) -> R<()> {
+        for (var, value, val) in writes {
+            let value = match value {
+                Some(v) => v,
+                None => {
+                    let x = self.read(Src::Val(val))?;
+                    self.bits_of(x)
+                }
+            };
+            self.g.store(var, value);
+        }
+        Ok(())
     }
 
     pub(super) fn t64(&mut self) -> u32 {
@@ -3919,9 +4157,21 @@ impl<'a> Tr<'a> {
         // the address modes (2 edge, 6 border) and the border colour of a gather with a level
         let mut edge = ([2u8; 2], 0u8);
         let ts = self.t_sampler();
-        let sampler = if loaded(self, samp.first()) {
+        let shadow = match samp.first() {
+            Some(&Src::Val(v)) if self.res().analysis.shadow_samplers.contains(&v) => {
+                Some(self.f.vals[v.0 as usize].reg)
+            }
+            _ => None,
+        };
+        let sampler = if loaded(self, samp.first()) || shadow.is_some() {
             let arr = self.sampler_array(cmp);
-            let si = self.bits_of(c.srcs[ns - 1][0]);
+            let si = match shadow {
+                Some(reg) => {
+                    let (var, tu) = (self.shadow_var(reg), self.g.t_u32());
+                    self.g.load(tu, var)
+                }
+                None => self.bits_of(c.srcs[ns - 1][0]),
+            };
             self.non_uniform(si);
             self.array_element(arr, ts, si)
         } else if let [Src::Const(a), Src::Const(b), Src::Const(c2), Src::Const(d)] = &samp[..4] {

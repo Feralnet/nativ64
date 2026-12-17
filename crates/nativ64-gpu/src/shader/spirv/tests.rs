@@ -6370,10 +6370,14 @@ pub(crate) mod stage {
     /// A pixel program like [`draw_ps_with`] whose user SGPR 12 holds a layout row of
     /// `root_type`: 3 a descriptor table, 5 the resource heap itself.
     fn draw_ps_rooted(pre: &[&'static str], sample: &'static str, root_type: u32) -> Vec<u8> {
-        let lines = ps_after(pre, &[sample]);
+        rooted_blob(&ps_after(pre, &[sample]), root_type)
+    }
+
+    /// The pixel program `lines` with the layout row of [`draw_ps_rooted`].
+    fn rooted_blob(lines: &[&'static str], root_type: u32) -> Vec<u8> {
         blob_bytes(
             false,
-            &prog(&lines),
+            &prog(lines),
             sigs(),
             sig(&[("SV_Target", 0, 64, 0, 0xf)]),
             |p, e| {
@@ -6494,6 +6498,67 @@ pub(crate) mod stage {
     /// As [`draw_ps_sampling_a_texture`], the S# a heap sampler at table + 0x40.
     pub(crate) fn draw_ps_sampling_a_heap_sampler() -> Vec<u8> {
         draw_ps_sampling(&TABLE_12_TEX_LOADED_SAMPLER)
+    }
+
+    /// A pixel program whose sampler words go through VGPRs that hold its own numbers, as a
+    /// console mesh program does: v10..v13 hold 0.25, the lanes that pass `0.5 < 1.0` (`taken`,
+    /// else none, `2.0 < 1.0`) copy the heap sampler at table + 0x40 there, a waterfall loop
+    /// samples through them in every lane and v10 is then read as a number. It writes the
+    /// sample's red and green in the taken lanes, else 0, and v10 in blue in the others.
+    pub(crate) fn draw_ps_sampling_through_a_reused_register(taken: bool) -> Vec<u8> {
+        let test = if taken {
+            "[w64] v_cmp_lt_f32 vcc, 0.5, v2"
+        } else {
+            "[w64] v_cmp_lt_f32 vcc, 2.0, v2"
+        };
+        let mut lines = vec![
+            "s_mov_b32 s13, 0",
+            "s_load_dwordx8 s[16:23], s[12:13], 0x20",
+            "s_load_dwordx4 s[24:27], s[12:13], 0x40",
+            "s_waitcnt lgkmcnt(0)",
+        ];
+        lines.extend(VREGS);
+        lines.extend([
+            "v_mul_f32 v10, v3, v3",
+            "v_mul_f32 v11, v3, v3",
+            "v_mul_f32 v12, v3, v3",
+            "v_mul_f32 v13, v3, v3",
+            test,
+            "[w64] s_and_saveexec_b64 s[46:47], vcc",
+            "[w64] s_cbranch_execz 4",
+            "v_mov_b32 v10, s24",
+            "v_mov_b32 v11, s25",
+            "v_mov_b32 v12, s26",
+            "v_mov_b32 v13, s27",
+            "[w64] s_or_b64 exec, exec, s[46:47]",
+            "[w64] s_mov_b64 s[44:45], exec",
+        ]);
+        let start = lines.len();
+        lines.extend([
+            "v_readfirstlane_b32 s32, v10",
+            "v_readfirstlane_b32 s33, v11",
+            "v_readfirstlane_b32 s34, v12",
+            "v_readfirstlane_b32 s35, v13",
+            "[w64] v_cmp_eq_u64 s[42:43], s[32:33], v[10:11]",
+            "[w64] v_cmp_eq_u64 vcc, s[34:35], v[12:13]",
+            "[w64] s_and_b64 s[42:43], s[42:43], vcc",
+            "[w64] s_and_saveexec_b64 s[40:41], s[42:43]",
+            "image_sample v[4:7], v[2:3], s[16:23], s[32:35] dmask:0xf dim:SQ_RSRC_IMG_2D",
+            "[w64] s_xor_b64 exec, exec, s[40:41]",
+        ]);
+        let words: usize = lines[start..].iter().map(|l| encoding(l).len() / 4).sum();
+        let back: &'static str = format!("s_cbranch_execnz {}", -(words as i32 + 1)).leak();
+        lines.extend([
+            back,
+            "[w64] s_mov_b64 exec, s[44:45]",
+            test,
+            "[w64] v_cndmask_b32 v4, v1, v4, vcc",
+            "[w64] v_cndmask_b32 v5, v1, v5, vcc",
+            "[w64] v_cndmask_b32 v6, v10, v6, vcc",
+            "v_mov_b32 v7, 1.0",
+            "exp mrt0, v4, v5, v6, v7 done",
+        ]);
+        rooted_blob(&lines, 3)
     }
 
     /// As [`draw_ps_sampling_a_heap_sampler`] with a depth compare (`image_sample_c_lz`, the
