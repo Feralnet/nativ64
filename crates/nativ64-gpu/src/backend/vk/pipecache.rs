@@ -1,9 +1,11 @@
 //! The persistent `VkPipelineCache` of a device: loaded from a file when the title's backend
 //! opens, passed to every pipeline creation, and written back by its own thread.
 //!
-//! A save happens off the render thread, once no new pipeline appeared for `SAVE_QUIET` (a
-//! compile burst is never interrupted: drivers lock the cache while they serialise it) and,
-//! for a large file, `SPACING_BYTES` apart from the previous one, and
+//! A save happens off the render thread, once no new pipeline appeared for `SAVE_QUIET`, or
+//! while pipelines are still pending but the last save (or the start) is `SAVE_PENDING` old —
+//! a cold cache compiles for many minutes without a quiet gap — and, for a large file,
+//! `SPACING_BYTES` apart from the previous one (drivers lock the cache while they serialise
+//! it, so a save briefly blocks pipeline creation), and
 //! again when the process leaves through `exit` or the cache is dropped. A run ended by `_exit`
 //! or a crash loses what was built since the last save. The driver's data is opaque, so no entry
 //! can be evicted: a cache grown past `MAX_BYTES` is not written and the previous file (under the
@@ -30,6 +32,12 @@ use std::time::{Duration, Instant};
 
 /// How long no pipeline must have been created before the cache is saved.
 const SAVE_QUIET: Duration = Duration::from_secs(5);
+/// With pipelines still pending, the cache is saved anyway once the last save (or the start)
+/// is this old: a cold cache compiles for many minutes without a quiet gap, and a crash would
+/// lose everything since the last save. The driver holds the cache's lock while it serialises
+/// it, so a save blocks pipeline creation for the write (11 s for a 1.3 GiB file); at this
+/// bound that is a small fraction of the time.
+const SAVE_PENDING: Duration = Duration::from_secs(180);
 /// The largest cache file read or written (a title's world needs more than 1 GiB; the copy is
 /// held once and freed at once, under the < 10 GB RAM budget at 1080p). A bigger cache is not
 /// written, the previous file stays.
@@ -104,11 +112,12 @@ fn accepted(data: &[u8], props: &vk::PhysicalDeviceProperties) -> bool {
         && data.get(16..32) == Some(&props.pipeline_cache_uuid[..])
 }
 
-/// Whether the saver should write now: pipelines wait, none was created for `SAVE_QUIET`, and
-/// the last save (or the load) of a file of `size` bytes is far enough behind.
+/// Whether the saver should write now: pipelines wait, and either none was created for
+/// `SAVE_QUIET` or the last save (or the start) is `SAVE_PENDING` old, and the last save of a
+/// file of `size` bytes is far enough behind.
 fn quiet_enough(new: usize, since_last_new: Duration, since_save: Duration, size: u64) -> bool {
     new > 0
-        && since_last_new >= SAVE_QUIET
+        && (since_last_new >= SAVE_QUIET || since_save >= SAVE_PENDING)
         && since_save >= Duration::from_secs(size / SPACING_BYTES)
 }
 
@@ -586,7 +595,7 @@ mod tests {
         assert!(!quiet_enough(
             100,
             SAVE_QUIET - Duration::from_millis(1),
-            hour,
+            Duration::from_secs(60),
             0
         ));
         assert!(quiet_enough(1, SAVE_QUIET, Duration::ZERO, 0));
@@ -594,6 +603,47 @@ mod tests {
         let gib = 1 << 30;
         assert!(!quiet_enough(9, SAVE_QUIET, Duration::from_secs(60), gib));
         assert!(quiet_enough(9, SAVE_QUIET, Duration::from_secs(256), gib));
+    }
+
+    #[test]
+    fn a_long_busy_stretch_saves_even_without_a_quiet_gap() {
+        // pipelines keep coming (no SAVE_QUIET gap) but the last save is old: save
+        assert!(quiet_enough(5, Duration::from_millis(1), SAVE_PENDING, 0));
+        assert!(quiet_enough(
+            5,
+            Duration::ZERO,
+            SAVE_PENDING + Duration::from_secs(60),
+            0
+        ));
+        // busy for a short time only: no save yet
+        assert!(!quiet_enough(
+            5,
+            Duration::from_millis(1),
+            SAVE_PENDING - Duration::from_millis(1),
+            0
+        ));
+        // nothing new never saves, however old the last save is
+        assert!(!quiet_enough(0, Duration::from_secs(60), SAVE_PENDING, 0));
+        assert!(!quiet_enough(
+            0,
+            Duration::ZERO,
+            Duration::from_secs(3600),
+            0
+        ));
+        // the spacing of a big file still wins over the pending bound
+        let gib = 1 << 30;
+        assert!(!quiet_enough(
+            5,
+            Duration::from_millis(1),
+            SAVE_PENDING,
+            gib
+        ));
+        assert!(quiet_enough(
+            5,
+            Duration::from_millis(1),
+            Duration::from_secs(256),
+            gib
+        ));
     }
 
     #[test]
