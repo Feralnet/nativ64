@@ -493,3 +493,88 @@ fn first_lane_of_a_buffer_flag_the_program_writes_stays_refused() {
     let e = io::translate_stage(&first_lane_of_a_buffer_flag(true), &[], None, 32).unwrap_err();
     assert!(format!("{e:?}").contains("first active lane"), "{e:?}");
 }
+
+/// One console wave (64 lanes, no `s_barrier`): every lane writes `100 + lane` to its shared
+/// memory cell, then reads the cell of lane `63 - lane`. With `nested` the read sits in a
+/// branch taken lane by lane, after a first read every lane runs.
+fn one_wave_lds_mirror(nested: bool) -> ParsedShader {
+    let mut lines = CS_BUFFER.to_vec();
+    lines.extend([
+        "v_lshlrev_b32 v1, 2, v0",
+        "v_add_nc_u32 v2, 100, v0",
+        "v_sub_nc_u32 v3, 63, v0",
+        "v_lshlrev_b32 v3, 2, v3",
+        "ds_write_b32 v1, v2",
+        "ds_read_b32 v4, v3",
+        "s_waitcnt lgkmcnt(0)",
+    ]);
+    if nested {
+        lines.extend([
+            "[w64] v_cmp_lt_u32 vcc, 5, v0",
+            "[w64] s_and_saveexec_b64 s[10:11], vcc",
+            "s_cbranch_execz 3",
+            "ds_read_b32 v4, v3",
+            "s_waitcnt lgkmcnt(0)",
+            "[w64] s_mov_b64 exec, s[10:11]",
+        ]);
+    }
+    lines.push("buffer_store_dword v4, v1, s[12:15], 0 offen");
+    let mut c = CsSpec::new(4 << 1, [64, 1, 1]);
+    c.lds = 256;
+    cs_blob(&lines, &c)
+}
+
+#[test]
+fn a_console_wave_split_in_two_meets_between_its_lds_write_and_read() {
+    // The console's 64 lanes write before any of them reads. Two subgroups of 32 need a
+    // barrier for that, and one only: reads do not conflict with each other. One subgroup of
+    // 64 runs the program as it is.
+    for nested in [false, true] {
+        let p = one_wave_lds_mirror(nested);
+        for (sg, want) in [(32, 1), (64, 0)] {
+            let t = io::translate_stage(&p, &[], None, sg).unwrap();
+            validate(&t.words);
+            assert_eq!(
+                control_barriers(&t.words),
+                want,
+                "nested {nested}, subgroup {sg}"
+            );
+        }
+        let t = io::translate_stage(&p, &[], None, 32).unwrap();
+        let Some(g) = device() else { continue };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (out, _) = g.run_stage(&t.words, [1, 1, 1], &[], &[], &[], 64).unwrap();
+        for (lane, v) in out.iter().enumerate() {
+            assert_eq!(*v, 163 - lane as u32, "nested {nested}, lane {lane}");
+        }
+    }
+}
+
+#[test]
+fn a_write_after_an_unordered_read_meets_too() {
+    // write, read, write: the second write must not reach the other part's read. The program's
+    // own barrier already orders what follows it.
+    let mut lines = CS_BUFFER.to_vec();
+    lines.extend([
+        "v_lshlrev_b32 v1, 2, v0",
+        "v_add_nc_u32 v2, 100, v0",
+        "v_sub_nc_u32 v3, 63, v0",
+        "v_lshlrev_b32 v3, 2, v3",
+        "ds_write_b32 v1, v2",
+        "ds_read_b32 v4, v3",
+        "ds_write_b32 v1, v2",
+        "s_waitcnt lgkmcnt(0)",
+        "s_barrier",
+        "ds_read_b32 v4, v3",
+        "s_waitcnt lgkmcnt(0)",
+        "buffer_store_dword v4, v1, s[12:15], 0 offen",
+    ]);
+    let mut c = CsSpec::new(4 << 1, [64, 1, 1]);
+    c.lds = 256;
+    let p = cs_blob(&lines, &c);
+    for (sg, want) in [(32, 3), (64, 1)] {
+        let t = io::translate_stage(&p, &[], None, sg).unwrap();
+        validate(&t.words);
+        assert_eq!(control_barriers(&t.words), want, "subgroup {sg}");
+    }
+}

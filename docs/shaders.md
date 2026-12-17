@@ -2818,8 +2818,13 @@ it says otherwise.
    translated 5 -> 228, all 228 validated (first run: 235 translated, 7 invalid, the implicit
    derivatives above). Left: wave32 126, loaded-descriptor words as numbers 49, typed buffers
    (`buffer_*_format*`, `tbuffer_*`) ~150, own address 38, `image_gather4` 30, DS atomics ~35.
-   **[unverified]**: lanes of one wave exchanging through LDS without `s_barrier` (the console's
-   lockstep is not reproduced; our invocations are free-running), a barrier after a lane-driven
+   Lanes of one wave exchanging through LDS without `s_barrier`: a group of one console wave needs
+   none, its lanes run each instruction together. When a wave64 compute group runs as two
+   subgroups of 32 (`Structured::split_wave`), `structure::lds_meetings` puts a workgroup barrier
+   before each LDS access that conflicts with one since the last barrier (write then read, read
+   then write, write then write), in the blocks `workgroup_flow` proves every invocation reaches;
+   an access in another block stays unordered.
+   **[unverified]**: a barrier after a lane-driven
    loop break, f32 sampled/storage image types against integer-format views (backend picks).
 
    * **As built (chunk 10c, part 2)**: `backend/vk/compute.rs` (new), `pipeline.rs`,

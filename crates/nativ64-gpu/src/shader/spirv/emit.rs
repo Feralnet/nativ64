@@ -795,6 +795,8 @@ struct Tr<'a> {
     /// The block being emitted, and `structure::workgroup_flow` once a barrier needs it.
     cur_block: usize,
     barrier_flow: Option<Vec<bool>>,
+    /// `structure::lds_meetings` of a `split_wave` program.
+    lds_meetings: crate::fx::HashSet<(usize, usize)>,
     /// The scalar variable of each spill slot `(vgpr, lane)` (`LaneUse::Slot*`).
     slots: HashMap<(u16, u8), u32>,
     /// `Structured::paired`: the spill slots of console lane `n + 32` (a spilled mask is a
@@ -1211,6 +1213,11 @@ fn build_once<'a>(
         lane_if_blocks: Vec::new(),
         cur_block: 0,
         barrier_flow: None,
+        lds_meetings: if s.split_wave {
+            crate::shader::structure::lds_meetings(f, s)
+        } else {
+            crate::fx::HashSet::default()
+        },
         slots,
         slots_high,
         leaves,
@@ -1561,6 +1568,10 @@ impl Tr<'_> {
                 // not read before the other half's preceding memory operation retires.
                 let (wg, semantics) = (self.g.k(2), self.g.k(0x948));
                 self.g.op0(Op::ControlBarrier, &[wg, wg, semantics]);
+            }
+            if self.lds_meetings.contains(&(b, k)) {
+                // the parts of the console wave meet, as if they ran the accesses together
+                self.exchange_barrier();
             }
             if self.code_address(i, b, k)? {
                 continue;

@@ -24,6 +24,7 @@ use std::fmt;
 
 mod dependence;
 mod lds;
+mod lds_order;
 mod quad_lane;
 mod uniform;
 mod wave;
@@ -31,6 +32,7 @@ pub use dependence::{
     console_exchanges, promote_uniform_first_lanes, unconverged_exchange_blocks, wave_by_halves,
     wave_dependence, wave_exchanges, workgroup_flow, WaveDependence,
 };
+pub use lds_order::lds_meetings;
 pub(crate) use quad_lane::quad_lane_suffices;
 use uniform::narrows;
 pub use uniform::{mask_bitwise, mask_count_half, Dom, ExecClass, LaneUse};
@@ -2642,6 +2644,9 @@ pub struct Structured {
     pub vote_width: u32,
     /// Original ordered expressions for proved scalar floating reductions.
     pub ordered_reductions: HashMap<usize, OrderedReduction>,
+    /// The workgroup is one console wave on several host subgroups: its shared memory accesses
+    /// need the meetings of `lds_meetings` (set by `io`).
+    pub split_wave: bool,
     /// Execute one console wave at a time with the entire workgroup cooperating.
     pub cooperative: bool,
     /// One host invocation runs console lanes `n` and `n + 32` of a wave64 wave, which is
@@ -2715,6 +2720,7 @@ pub fn structure_with(f: &Func, allow_cross_lane: bool) -> Result<Structured, St
         vote_width: 0,
         ordered_reductions: HashMap::default(),
         cooperative: false,
+        split_wave: false,
         paired: false,
         uniform_sgprs: HashSet::default(),
         thread_ids: Vec::new(),

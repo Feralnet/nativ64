@@ -1299,6 +1299,9 @@ pub fn prepare_stage_wave(
             {
                 st.vote_width = 32;
             }
+            st.split_wave = !func.wave32
+                && matches!(rec.data, StageData::Compute(_))
+                && group_lanes.is_some_and(|n| n > subgroup_size && n <= 64);
             return Ok(());
         }
         Err(e) => e,
