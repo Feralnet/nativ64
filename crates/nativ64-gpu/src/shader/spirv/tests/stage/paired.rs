@@ -1,5 +1,5 @@
 use super::*;
-use crate::shader::structure::pair_waves;
+use crate::shader::structure::{pair_waves, LaneUse};
 
 /// A console wave per value of `v2`; lane `n` loops `(n & 63) / 8 + wave` more times than
 /// it has to, so the waves run different numbers of trips and the halves of a wave leave at
@@ -580,6 +580,43 @@ fn paired_wave_branches_and_loops_on_a_device() {
             20 + (l & 3) + w,
         ]
     });
+}
+
+/// The first lane of a pair with swapped words is refused, although pairing renames the
+/// meaning that asks for the proof (`ExecFirst` becomes `MaskFirst`). The structurer
+/// already rejects such a pair written in assembly, so the words are swapped in the IR.
+#[test]
+fn paired_refuses_the_first_lane_of_swapped_exec_words() {
+    let mut lines = CS_BUFFER.to_vec();
+    lines.extend([
+        "v_and_b32 v3, 63, v0",
+        "v_lshrrev_b32 v6, 3, v3",
+        "v_mov_b32 v4, 0",
+        "[w64] s_mov_b64 s[6:7], exec",
+        // a loop the lanes leave at different trips
+        "[w64] v_cmp_lt_u32 vcc, v4, v6",
+        "[w64] s_and_b64 exec, exec, vcc",
+        "v_add_nc_u32 v4, 1, v4",
+        "[w64] s_ff1_i32_b64 s4, exec",
+        "v_mov_b32 v8, s4",
+        "[w64] s_cbranch_execnz -6",
+        "[w64] s_mov_b64 exec, s[6:7]",
+    ]);
+    let p = cs_blob(&lines, &CsSpec::new(4 << 1, [64, 1, 1]));
+    let (mut f, mut s) = built(&p);
+    assert!(
+        s.masks.lanes.values().any(|u| *u == LaneUse::ExecFirst),
+        "{:?}",
+        s.masks.lanes
+    );
+    for i in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        if i.instr.name() == "s_ff1_i32_b64" {
+            i.srcs[0].swap(0, 1);
+        }
+    }
+    let e = io::prepare_paired(&f, &mut s, 32, p.record().unwrap()).unwrap_err();
+    assert!(e.1.contains("canonical console low/high words"), "{}", e.1);
+    assert!(!s.paired);
 }
 
 /// The paired form is tried only where every other path refuses.

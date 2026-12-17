@@ -1494,8 +1494,11 @@ pub(crate) fn prepare_paired(
         };
         return Err((i.instr.at, format!("{why}: {name}")));
     }
-    // the mask words are the ballots of the two halves, as the cooperative mode's are
-    if let Some(d) = structure::cooperative_mask_refusal(func, &paired) {
+    // The mask words are the ballots of the two halves, as the cooperative mode's are. Both
+    // forms are checked: pairing renames `ExecFirst` to `MaskFirst`, which needs no proof.
+    if let Some(d) = structure::cooperative_mask_refusal(func, st)
+        .or_else(|| structure::cooperative_mask_refusal(func, &paired))
+    {
         return Err((d.at, d.what.to_string()));
     }
     // Each subgroup follows its own wave's scalar path: a barrier that waves can skip or
