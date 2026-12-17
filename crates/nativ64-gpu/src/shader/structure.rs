@@ -1140,7 +1140,10 @@ fn wide_blocker(
                         ) || (cross_ok
                             && matches!(
                                 u,
-                                LaneUse::FirstLane | LaneUse::FirstSet | LaneUse::ReadHostLane
+                                LaneUse::FirstLane
+                                    | LaneUse::FirstSet
+                                    | LaneUse::ReadHostLane
+                                    | LaneUse::ReadLaneDyn
                             ))
                             || (cross_ok
                                 && matches!(u, LaneUse::BallotCount | LaneUse::EarlyCount)

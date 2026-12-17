@@ -3155,5 +3155,7 @@ ff000c4a64000000	v_add_nc_u32 v6, 100, v0
 8400a27d	v_cmpx_lt_u32 4, v0
 147e0387	s_and_b32 s3, s20, exec_lo
 031381be	s_ff1_i32_b32 s1, s3
+040060d706030000	v_readlane_b32 s4, v6, s1
 001070e001090380	buffer_store_dword v9, v1, s[12:15], 0 offen
+01820181	s_add_i32 s1, s1, 2
 0102127e	v_mov_b32 v9, s1

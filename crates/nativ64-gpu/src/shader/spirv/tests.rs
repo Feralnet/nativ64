@@ -10155,6 +10155,26 @@ pub(crate) mod stage {
         }
     }
 
+    /// ISA: `v_readlane_b32` reads the lane its scalar names (0 + 2) whatever EXEC holds:
+    /// lanes 0..20 store 102.
+    #[test]
+    fn a_dynamic_lane_read_keeps_a_branch_subgroup_wide_on_the_gpu() {
+        let Some(out) = run_wide_region(&[
+            "s_and_b32 s3, s20, exec_lo",
+            "s_ff1_i32_b32 s1, s3",
+            "s_add_i32 s1, s1, 2",
+            "v_readlane_b32 s4, v6, s1",
+            "s_barrier",
+            "v_mov_b32 v9, s4",
+        ]) else {
+            return;
+        };
+        for (lane, got) in out.iter().enumerate() {
+            let want = if lane < 20 { 102 } else { 7 };
+            assert_eq!(*got, want, "lane {lane}");
+        }
+    }
+
     #[test]
     fn a_quad_swizzle_keeps_a_derivative_branch_subgroup_wide() {
         use crate::shader::spirv::Host;
