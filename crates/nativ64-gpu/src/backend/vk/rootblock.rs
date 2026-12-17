@@ -468,24 +468,20 @@ mod tests {
         assert_eq!(u32_at(&b, 4 * 8), 0);
     }
 
-    /// The slots the title writes after the heap was first reached by a draw are read too: the
-    /// import made then holds the pages written by then only.
-    #[test]
-    fn heap_slots_written_after_the_first_draw_are_reached() {
-        use super::super::gpumem::GpuMemory;
+    /// A view heap of `count` descriptors placed at title address `at`.
+    fn placed_view_heap(at: usize, count: u32) -> *mut c_void {
         use crate::d3d12::descriptor::{create_descriptor_heap, DESCRIPTOR_HEAP_IIDS};
-        use nativ64::api_ms_win_core_memory as table;
-        let _changes = super::super::tests::gpu_changes_lock();
-        let Some(g) = super::super::tests::gpu_or_skip() else {
-            return;
-        };
-        const COUNT: u32 = 0x8000;
-        const SIZE: usize = COUNT as usize * 32;
-        // a heap placed in title memory, as the titles make theirs: no page is written yet
-        let at = table::alloc(0, SIZE, table::MEM_RESERVE | table::MEM_COMMIT, 0x04, None).unwrap();
         // kind 0 (views), then the placement: address and size
-        let place = [at as u32, (at >> 32) as u32, SIZE as u32, 0];
-        let desc = [0u32, COUNT, 0, 0, place[0], place[1], place[2], place[3]];
+        let desc = [
+            0u32,
+            count,
+            0,
+            0,
+            at as u32,
+            (at >> 32) as u32,
+            count * 32,
+            0,
+        ];
         let mut heap = std::ptr::null_mut();
         // SAFETY: a description with room after it, and a valid out pointer.
         let hr = unsafe {
@@ -500,6 +496,24 @@ mod tests {
         // SAFETY: the heap object just made.
         let start = unsafe { XObject::<DescriptorHeapData>::data(heap) }.start;
         assert_eq!(start, at as u64);
+        heap
+    }
+
+    /// The slots the title writes after the heap was first reached by a draw are read too: the
+    /// import made then holds the pages written by then only.
+    #[test]
+    fn heap_slots_written_after_the_first_draw_are_reached() {
+        use super::super::gpumem::GpuMemory;
+        use nativ64::api_ms_win_core_memory as table;
+        let _changes = super::super::tests::gpu_changes_lock();
+        let Some(g) = super::super::tests::gpu_or_skip() else {
+            return;
+        };
+        const COUNT: u32 = 0x8000;
+        const SIZE: usize = COUNT as usize * 32;
+        // a heap placed in title memory, as the titles make theirs: no page is written yet
+        let at = table::alloc(0, SIZE, table::MEM_RESERVE | table::MEM_COMMIT, 0x04, None).unwrap();
+        let heap = placed_view_heap(at, COUNT);
         let mut args = RootArgs::default();
         args.apply(&Command::Heaps(vec![heap as usize]));
         let table_at = at as u64 + 0x40;
@@ -531,6 +545,57 @@ mod tests {
         // SAFETY: the object made above, last reference.
         unsafe { XObject::<DescriptorHeapData>::release(heap) };
         table::release(at).unwrap();
+    }
+
+    /// A root descriptor's estimate stops at its allocation; the heap holding it, a length the
+    /// title declared, is still reached to its end, over the short import made first.
+    #[test]
+    fn a_heap_keeps_its_reach_past_a_root_descriptor() {
+        use super::super::gpumem::GpuMemory;
+        use nativ64::api_ms_win_core_memory as table;
+        let _changes = super::super::tests::gpu_changes_lock();
+        let Some(g) = super::super::tests::gpu_or_skip() else {
+            return;
+        };
+        const HALF: usize = 0x80000;
+        const COUNT: u32 = 0x8000;
+        const SIZE: usize = COUNT as usize * 32;
+        // two adjacent allocations, the heap over both
+        let at = table::alloc(0, SIZE, table::MEM_RESERVE, 0x04, None).unwrap();
+        table::release(at).unwrap();
+        for a in [at, at + HALF] {
+            table::alloc(a, HALF, table::MEM_RESERVE | table::MEM_COMMIT, 0x04, None).unwrap();
+        }
+        let heap = placed_view_heap(at, COUNT);
+        let mut args = RootArgs::default();
+        args.apply(&Command::Heaps(vec![heap as usize]));
+        let near = at as u64 + 0x100;
+        args.views.insert(2, near);
+        let mut m = GpuMemory::new(&g);
+        let mut draw = |rows: &[RootLayout]| {
+            fill(rows, &args, 0, &mut |a, span| {
+                let t = m.translate_span(a, span)?;
+                Some((t.address, m.reach(a)))
+            })
+            .map(|b| {
+                (
+                    u32_at(&b, TABLE_REACH + 4 * 7) as usize,
+                    m.reach(near) as usize,
+                )
+            })
+            .unwrap()
+        };
+        let (_, short) = draw(&[row(1, 0, 2, 0, 2)]);
+        assert_eq!(short, HALF - 0x100);
+        let (heap_reach, long) = draw(&[row(1, 0, 2, 0, 2), row(5, 0, 1, 7, 0)]);
+        assert_eq!(heap_reach, SIZE);
+        assert_eq!(long, SIZE - 0x100);
+        drop(m);
+        // SAFETY: the object made above, last reference.
+        unsafe { XObject::<DescriptorHeapData>::release(heap) };
+        for a in [at, at + HALF] {
+            table::release(a).unwrap();
+        }
     }
 
     #[test]
