@@ -3187,3 +3187,4 @@ fa02087e024009ff	v_mov_b32_dpp v4, v2 row_mirror row_mask:0xf bank_mask:0xf boun
 0202127e	v_mov_b32 v9, s2
 0302127e	v_mov_b32 v9, s3
 ff000c4a00000020	v_add_nc_u32 v6, 0x20000000, v0
+8800827d	v_cmp_lt_u32 vcc_lo, 8, v0

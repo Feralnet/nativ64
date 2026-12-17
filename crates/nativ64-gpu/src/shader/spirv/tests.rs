@@ -10288,6 +10288,24 @@ pub(crate) mod stage {
         }
     }
 
+    /// ISA: a compare writes 0 for the lanes outside EXEC, so of the lanes 0..20 that run
+    /// the region, the 11 above 8 are counted; lanes 20..32 pass the compare but add nothing.
+    #[test]
+    fn a_count_of_a_compare_mask_skips_the_lanes_outside_exec_on_the_gpu() {
+        let Some(out) = run_wide_region(&[
+            "v_cmp_lt_u32 vcc_lo, 8, v0",
+            "s_bcnt1_i32_b32 s4, vcc_lo",
+            "s_barrier",
+            "v_mov_b32 v9, s4",
+        ]) else {
+            return;
+        };
+        for (lane, got) in out.iter().enumerate() {
+            let want = if lane < 20 { 11 } else { 7 };
+            assert_eq!(*got, want, "lane {lane}");
+        }
+    }
+
     #[test]
     fn a_quad_swizzle_keeps_a_derivative_branch_subgroup_wide() {
         use crate::shader::spirv::Host;
