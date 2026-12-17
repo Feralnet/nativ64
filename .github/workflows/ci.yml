@@ -30,6 +30,8 @@ jobs:
       - run: cargo clippy -- -D warnings
       - name: Vulkan on lavapipe (Mesa's CPU driver)
         run: sudo apt-get update && sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
+      # two tests start the compile helper: it must be built first
+      - run: cargo build --workspace --bins
       - run: cargo test
         env:
           NATIV64_GPU: llvmpipe
