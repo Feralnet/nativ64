@@ -3197,3 +3197,37 @@ a102087e	v_mov_b32 v4, 33
 142490be	[w64] s_and_saveexec_b64 s[16:17], s[20:21]
 050061d702020102	v_writelane_b32 v5, s2, 1
 050060d705030102	v_readlane_b32 s5, v5, 1
+8904887d	v_cmp_gt_u32 vcc_lo, 9, v2
+7e038bbe	s_mov_b32 s11, exec_lo
+8404287d	v_cmpx_gt_i32 4, v2
+0c0b7e87	s_and_b32 exec_lo, s12, s11
+0b7e7e8a	s_andn2_b32 exec_lo, s11, exec_lo
+7e0c7e88	s_or_b32 exec_lo, exec_lo, s12
+0c0b7e8a	s_andn2_b32 exec_lo, s12, s11
+1402067e	v_mov_b32 v3, s20
+0a04887d	v_cmp_gt_u32 vcc_lo, s10, v2
+6a3c8dbe	s_and_saveexec_b32 s13, vcc_lo
+0d03febe	s_mov_b32 exec_lo, s13
+0a810a81	s_add_i32 s10, s10, 1
+0a8206bf	s_cmp_eq_u32 s10, 2
+f7ff84bf	s_cbranch_scc0 -9
+08020c7e	v_mov_b32 v6, s8
+7e038cbe	s_mov_b32 s12, exec_lo
+7e038ebe	s_mov_b32 s14, exec_lo
+8404a87d	v_cmpx_gt_u32 4, v2
+82040634	v_lshlrev_b32 v3, 2, v2
+056a0fd7030d0002	v_add_co_u32 v5, vcc_lo, v3, s6
+066a28d50700a901	v_add_co_ci_u32 v6, vcc_lo, s7, 0, vcc_lo
+008030dc05007d05	global_load_dword v5, v[5:6], off
+0e03febe	s_mov_b32 exec_lo, s14
+8104a27d	v_cmpx_lt_u32 1, v2
+09020c7e	v_mov_b32 v6, s9
+0603127e	v_mov_b32 v9, v6
+0c03febe	s_mov_b32 exec_lo, s12
+0603107e	v_mov_b32 v8, v6
+0a020c7e	v_mov_b32 v6, s10
+8004827d	v_cmp_lt_u32 vcc_lo, 0, v2
+8004a27d	v_cmpx_lt_u32 0, v2
+0a040c56	v_fmac_f32 v6, s10, v2
+0603147e	v_mov_b32 v10, v6
+0b04a87d	v_cmpx_gt_u32 s11, v2

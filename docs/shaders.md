@@ -1437,9 +1437,9 @@ the address would keep it.
 
 A lane that keeps the address is harmless when a later whole write covers it before any
 read: a reader whose EXEC is within that write's sees the new value. EXEC inclusion follows
-`v_cmpx`, `s_and` / `s_andn2` / `s_or` / `s_xor` of masks, `*_saveexec` and loop phis. In
-wave32 programs it follows `v_cmpx`, `s_and_saveexec` and `s_andn2`, which only take lanes
-out of an EXEC. The walk over one value's readers stops after 1024 values. The
+`v_cmpx`, `s_and` / `s_andn2` / `s_or` / `s_xor` of masks, `*_saveexec` and phis, in wave64
+and wave32 programs. A phi is followed only where the including mask is not computed again (it
+strictly dominates the phi). The walk over one value's readers stops after 1024 values. The
 cover is dropped across a phi where its EXEC could be computed again. This is the usual
 case of a table address in a loop body whose register is reused by the next trip.
 
@@ -1451,6 +1451,15 @@ computed again inside the loop stays refused. Code values never write the numeri
 register variable, so the emitter reads the older value from it. The walk is limited to
 1024 values; past that only the 16 nearest writes are followed. It runs once per old
 operand and only where a code address can reach.
+
+When that still finds an address among the old lanes, a second proof follows each address with
+the EXEC it was written under (`Holders`, `still_read`). A register that held an address in the
+lanes of one branch and is joined with its older value needs it: some lanes never held the
+address, the others lost it later. A whole write under an EXEC that includes the address's
+ends it, whether it comes before the old value is taken or after. That EXEC must be computed
+above the address write and above every phi between the two. Every lane read later then
+holds a number, which the numeric register variable has. Anything else stays refused: a
+narrower last write, a read before it, an accumulator, an unrelated or recomputed EXEC.
 
 **Run-time clamp.** An index no proof bounds (a float converted to an integer, a value read
 from a constant buffer or a first lane, a bound wider than the data) is not refused: the load

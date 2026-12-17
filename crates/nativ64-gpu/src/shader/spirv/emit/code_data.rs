@@ -565,21 +565,22 @@ fn left_out(f: &Func, ei: Exec, reg: Reg, x: Val) -> Option<Src> {
     let ValDef::Inst { block, index } = f.vals[x.0 as usize].def else {
         return None;
     };
-    let j = &f.blocks[block].insts[index];
+    let (ej, old) = masked_old(f, &f.blocks[block].insts[index], reg, x)?;
+    (ej == ei || lineage(f, Some(ej)).within(Some(ei))).then_some(old)
+}
+
+/// The EXEC the vector instruction `j` wrote `x` to `reg` under, and the value the other lanes
+/// keep. `None` for writes that ignore EXEC.
+fn masked_old(f: &Func, j: &Inst, reg: Reg, x: Val) -> Option<(Exec, Src)> {
     let masked = !matches!(
         j.instr.enc,
         Enc::Sop1 | Enc::Sop2 | Enc::Sopc | Enc::Sopk | Enc::Sopp | Enc::Smem
     ) && !["writelane", "movrel", "swap"]
         .iter()
         .any(|p| j.instr.name().contains(p));
-    let ej = exec_src(f, j).filter(|_| masked)?;
-    if !j.dsts.contains(&(reg, x)) || ej != ei && !lineage(f, Some(ej)).within(Some(ei)) {
-        return None;
-    }
-    j.imps
-        .iter()
-        .find(|b| b.0 == reg && old_value(j, b))
-        .map(|b| b.1)
+    let ej = exec_src(f, j).filter(|_| masked && j.dsts.contains(&(reg, x)))?;
+    let old = j.imps.iter().find(|b| b.0 == reg && old_value(j, b))?.1;
+    Some((ej, old))
 }
 
 /// The EXEC `ei` cannot be computed again between a write that reaches a phi of `block` and a
@@ -592,6 +593,22 @@ fn settled(f: &Func, ei: Exec, block: usize) -> bool {
             ValDef::Phi { block, .. } | ValDef::Inst { block, .. } => block,
         };
         std::iter::successors(f.idom[block], |&d| f.idom[d]).any(|d| d == def)
+    })
+}
+
+/// The EXEC `e` is the one the instruction `at` (block, index) ran after, until that
+/// instruction runs again: each of its definitions dominates it.
+fn computed_above(f: &Func, e: Exec, at: (usize, usize)) -> bool {
+    [e.0, e.1].iter().all(|&s| {
+        let same_block = match s {
+            Src::Val(v) => match f.vals[v.0 as usize].def {
+                ValDef::Phi { block, .. } => block == at.0,
+                ValDef::Inst { block, index } => block == at.0 && index < at.1,
+                ValDef::Arg => true,
+            },
+            _ => true,
+        };
+        same_block || settled(f, (s, s), at.0)
     })
 }
 
@@ -641,19 +658,345 @@ fn joined(f: &Func, may: &[bool], ei: Exec, reg: Reg, start: Src) -> Option<Vec<
     (!ends.is_empty()).then_some(ends)
 }
 
+/// A write that may have put a code address in the lanes of `exec`.
+#[derive(Clone, PartialEq)]
+struct Site {
+    exec: Exec,
+    /// The instruction, by block and index.
+    at: (usize, usize),
+    /// The blocks of the phis its value went through.
+    crossed: Vec<usize>,
+}
+
+impl Site {
+    /// A whole write under `e`, made with the value of this site, took every lane of it. `e`
+    /// must be the mask the site's was a part of, not one computed again since.
+    fn ended_by(&self, f: &Func, e: Exec) -> bool {
+        computed_above(f, e, self.at)
+            && self.crossed.iter().all(|&b| settled(f, e, b))
+            && lanes_within(f, self.exec, e, &mut Vec::new())
+    }
+}
+
+/// Where code addresses can be, lane by lane.
+struct Holders {
+    /// The writes whose code address some lane of the value may hold.
+    sites: Vec<Vec<Site>>,
+    /// The instruction defining the value may write one, in its own lanes.
+    written: Vec<bool>,
+    /// Masks under which every lane of the value holds a number, when it has `sites`. Each is
+    /// computed above the value, so it is still the same mask wherever the value is read.
+    numbers: Vec<Vec<Exec>>,
+}
+
+impl Holders {
+    fn any(&self, v: Val) -> bool {
+        !self.sites[v.0 as usize].is_empty()
+    }
+
+    /// A reader under `e` can meet an address in `s`.
+    fn seen_by(&self, f: &Func, s: Src, e: Option<Exec>) -> bool {
+        match s {
+            Src::CodeLo(_) | Src::CodeHi => true,
+            Src::Val(v) => {
+                self.any(v)
+                    && !e.is_some_and(|e| {
+                        self.numbers[v.0 as usize]
+                            .iter()
+                            .any(|&c| lanes_within(f, e, c, &mut Vec::new()))
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    /// The least solution: `sites` only grow and `numbers` only shrinks from "no address
+    /// anywhere". `None` when it takes too many rounds.
+    fn new(f: &Func) -> Option<Self> {
+        let n = f.vals.len();
+        let mut this = Self {
+            sites: vec![Vec::new(); n],
+            written: vec![false; n],
+            numbers: vec![Vec::new(); n],
+        };
+        for _ in 0..32 {
+            let mut changed = false;
+            for (b, block) in f.blocks.iter().enumerate() {
+                for p in &block.phis {
+                    if !p.args.iter().any(|a| this.seen_by(f, a.1, None)) {
+                        continue;
+                    }
+                    let numbers = this.joined_numbers(f, b, &p.args);
+                    let mut sites = Vec::new();
+                    for (_, s) in &p.args {
+                        match s {
+                            Src::Val(v) => sites.extend(this.sites[v.0 as usize].iter().cloned()),
+                            Src::CodeLo(_) | Src::CodeHi => sites.push(Site {
+                                exec: (Src::Const(u32::MAX), Src::Const(u32::MAX)),
+                                at: (b, 0),
+                                crossed: Vec::new(),
+                            }),
+                            _ => {}
+                        }
+                    }
+                    for s in &mut sites {
+                        if let Err(at) = s.crossed.binary_search(&b) {
+                            s.crossed.insert(at, b);
+                        }
+                    }
+                    changed |= this.set(p.dst, true, sites, numbers);
+                }
+                for (k, i) in block.insts.iter().enumerate() {
+                    changed |= this.step(f, (b, k), i);
+                }
+            }
+            if !changed {
+                return Some(this);
+            }
+        }
+        None
+    }
+
+    fn set(&mut self, v: Val, written: bool, sites: Vec<Site>, numbers: Vec<Exec>) -> bool {
+        let v = v.0 as usize;
+        let mut changed = self.written[v] != written || self.numbers[v] != numbers;
+        self.written[v] = written;
+        self.numbers[v] = numbers;
+        let own = &mut self.sites[v];
+        for s in sites {
+            let same = |o: &&mut Site| (o.exec, o.at) == (s.exec, s.at);
+            if let Some(o) = own.iter_mut().find(same) {
+                for b in s.crossed {
+                    if let Err(at) = o.crossed.binary_search(&b) {
+                        o.crossed.insert(at, b);
+                        changed = true;
+                    }
+                }
+            } else {
+                own.push(s);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// The masks of numbers every input of a phi of `block` has.
+    fn joined_numbers(&self, f: &Func, block: usize, args: &[(usize, Src)]) -> Vec<Exec> {
+        let mut all: Option<Vec<Exec>> = None;
+        for (_, s) in args {
+            let own = match s {
+                Src::Val(v) if self.any(*v) => &self.numbers[v.0 as usize],
+                Src::CodeLo(_) | Src::CodeHi => return Vec::new(),
+                _ => continue,
+            };
+            let within =
+                |e: Exec, of: &[Exec]| of.iter().any(|&c| lanes_within(f, e, c, &mut Vec::new()));
+            all = Some(match all {
+                None => own.clone(),
+                Some(all) => {
+                    let mut both: Vec<Exec> =
+                        all.iter().copied().filter(|&e| within(e, own)).collect();
+                    for &e in own {
+                        if !both.contains(&e) && within(e, &all) {
+                            both.push(e);
+                        }
+                    }
+                    both
+                }
+            });
+        }
+        let mut all = all.unwrap_or_default();
+        all.retain(|&c| settled(f, c, block));
+        all
+    }
+
+    fn step(&mut self, f: &Func, at: (usize, usize), i: &Inst) -> bool {
+        let exec = exec_src(f, i);
+        // a load of constant data consumes the address and returns numbers
+        let load = is_table_read(i)
+            || i.instr.enc == Enc::Smem && i.instr.name().starts_with("s_load_dword");
+        let operands = !load && i.srcs.iter().flatten().any(|s| self.seen_by(f, *s, exec));
+        let mut changed = false;
+        for &(reg, dst) in &i.dsts {
+            let masked = masked_old(f, i, reg, dst);
+            let written = operands
+                || i.imps.iter().any(|a| {
+                    // EXEC picks the lanes, it is no part of what they get
+                    if matches!(a.0, Reg::ExecLo | Reg::ExecHi) && masked.is_some() {
+                        return false;
+                    }
+                    let kept = masked.is_some() && old_value(i, a);
+                    // the old value of its own lanes goes into what a partial write leaves
+                    let used = !kept || a.0 == reg && !whole_write(i);
+                    used && self.seen_by(f, a.1, exec)
+                });
+            let old = masked.and_then(|(e, old)| match old {
+                Src::Val(v) => self.any(v).then_some((e, v)),
+                _ => None,
+            });
+            let mut sites = Vec::new();
+            if let Some((e, old)) = old {
+                sites.clone_from(&self.sites[old.0 as usize]);
+                if whole_write(i) {
+                    sites.retain(|s| !s.ended_by(f, e));
+                }
+            }
+            if written {
+                let all = (Src::Const(u32::MAX), Src::Const(u32::MAX));
+                sites.push(Site {
+                    exec: masked.map_or(all, |m| m.0),
+                    at,
+                    crossed: Vec::new(),
+                });
+            }
+            if sites.is_empty() {
+                // an address seen in an earlier round stays: the rounds only add
+                if !self.any(dst) {
+                    continue;
+                }
+            }
+            let mut numbers = Vec::new();
+            if let (false, Some((e, old))) = (written, old) {
+                numbers.clone_from(&self.numbers[old.0 as usize]);
+                if !numbers
+                    .iter()
+                    .any(|&c| lanes_within(f, e, c, &mut Vec::new()))
+                {
+                    numbers.retain(|&c| !lanes_within(f, c, e, &mut Vec::new()));
+                    numbers.push(e);
+                }
+            }
+            changed |= self.set(dst, written, sites, numbers);
+        }
+        changed
+    }
+}
+
+/// Every value behind `start` that lanes of `reg` something reads can hold, none of which may be
+/// a code address; `None` without that proof. The lanes of a write that can only be a number
+/// hold one; any other write must have lost its lanes to a later whole write, met on the
+/// way back or, past the reader of `start`, by `unused`. The lanes a write left out hold the
+/// value before it, as the register variable does, since a code value never writes it.
+fn still_read(
+    f: &Func,
+    holders: &Holders,
+    reg: Reg,
+    start: Val,
+    unused: &mut dyn FnMut(&Stale) -> bool,
+) -> Option<Vec<Src>> {
+    let first = (start, Vec::new());
+    let mut known: HashSet<(Val, Vec<Exec>)> = HashSet::default();
+    known.insert(first.clone());
+    // the values, with the later whole writes whose masks are still the ones computed above
+    let mut seen = vec![first];
+    let mut crossed = Vec::new();
+    let mut overwritten = Vec::new();
+    let mut ends = Vec::new();
+    let mut k = 0;
+    while let Some((x, covers)) = seen.get(k).cloned() {
+        k += 1;
+        if seen.len() > 1024 {
+            return None;
+        }
+        if !holders.any(x) {
+            ends.push(Src::Val(x));
+            continue;
+        }
+        let (next, covers): (Vec<Src>, _) = match f.vals[x.0 as usize].def {
+            ValDef::Arg => return None,
+            ValDef::Phi { block, index } => {
+                let phi = &f.blocks[block].phis[index];
+                if phi.reg != reg {
+                    return None;
+                }
+                crossed.push(block);
+                let mut kept = covers;
+                kept.retain(|&c| settled(f, c, block));
+                (phi.args.iter().map(|a| a.1).collect(), kept)
+            }
+            ValDef::Inst { block, index } => {
+                let i = &f.blocks[block].insts[index];
+                let (exec, old) = masked_old(f, i, reg, x)?;
+                let mut kept = covers;
+                if !holders.written[x.0 as usize] {
+                    if !kept.contains(&exec) {
+                        kept.push(exec);
+                    }
+                } else if !kept.iter().any(|&c| {
+                    computed_above(f, c, (block, index))
+                        && lanes_within(f, exec, c, &mut Vec::new())
+                }) && !overwritten.contains(&(exec, (block, index)))
+                {
+                    overwritten.push((exec, (block, index)));
+                }
+                (vec![old], kept)
+            }
+        };
+        for s in next {
+            let Src::Val(v) = s else { return None };
+            let node = (v, covers.clone());
+            if known.insert(node.clone()) {
+                seen.push(node);
+            }
+        }
+    }
+    // after the walk: a value can be reached again through phis met later
+    let lost = overwritten.iter().all(|&(exec, at)| {
+        unused(&Stale {
+            exec,
+            at,
+            crossed: &crossed,
+        })
+    });
+    (lost && !ends.is_empty()).then_some(ends)
+}
+
+/// What `old_sources` needs to pass over the writes nothing reads.
+struct Unread {
+    readers: Vec<Vec<Reader>>,
+    holders: Option<Holders>,
+    memo: ExecMemo,
+}
+
 /// The values the lanes `i` leaves out can hold, for its old-value operand `a`: when `i` writes
 /// whole registers and the old value was itself written under an EXEC whose lanes are all
 /// lanes of `i`'s, the lanes `i` leaves out are ones that write left out too, so they hold
 /// the value before it (followed through such writes, and through the phis joining them). A
 /// code address the old value held in the overwritten lanes is then no operand of `i`.
-fn old_sources(f: &Func, may: &[bool], i: &Inst, a: &(Reg, Src)) -> Vec<Src> {
-    if !matches!(a.1, Src::Val(v) if may[v.0 as usize]) {
+fn old_sources(
+    f: &Func,
+    may: &[bool],
+    i: &Inst,
+    a: &(Reg, Src),
+    unread_past: &mut Unread,
+) -> Vec<Src> {
+    let holds = |s: &Src| matches!(s, Src::Val(v) if may[v.0 as usize]);
+    let Src::Val(start) = a.1 else {
+        return vec![a.1];
+    };
+    if !holds(&a.1) {
         return vec![a.1];
     }
     let Some(ei) = exec_src(f, i).filter(|_| old_value(i, a) && whole_write(i)) else {
         return vec![a.1];
     };
-    if let Some(all) = joined(f, may, ei, a.0, a.1) {
+    let all = joined(f, may, ei, a.0, a.1);
+    if all.as_ref().is_none_or(|all| all.iter().any(holds)) {
+        let dst = i.dsts.iter().find(|d| d.0 == a.0).unwrap().1;
+        let Unread {
+            readers,
+            holders,
+            memo,
+        } = unread_past;
+        let mut unused = |s: &Stale| unread(f, readers, memo, dst, Some(s));
+        if let Some(read) = holders
+            .as_ref()
+            .and_then(|h| still_read(f, h, a.0, start, &mut unused))
+        {
+            return read;
+        }
+    }
+    if let Some(all) = all {
         return all;
     }
     // too large a history: the nearest writes alone
@@ -726,6 +1069,15 @@ fn lanes_within(f: &Func, e: Exec, of: Exec, seen: &mut Vec<Exec>) -> bool {
     if seen.len() >= 64 {
         return false;
     }
+    if e == (Src::Const(0), Src::Const(u32::MAX)) && of.1 == e.1 {
+        return true;
+    }
+    if let (Src::Val(lo), Src::Const(u32::MAX)) = e {
+        seen.push(e);
+        let held = of.1 == e.1 && lanes_within32(f, lo, of, seen);
+        seen.pop();
+        return held;
+    }
     let (Src::Val(lo), Src::Val(hi)) = e else {
         return false;
     };
@@ -733,11 +1085,13 @@ fn lanes_within(f: &Func, e: Exec, of: Exec, seen: &mut Vec<Exec>) -> bool {
     let held = match (f.vals[lo.0 as usize].def, f.vals[hi.0 as usize].def) {
         (ValDef::Phi { block, index }, ValDef::Phi { block: b, index: h }) if b == block => {
             let phis = &f.blocks[block].phis;
-            phis[index].args.iter().all(|&(pred, lo)| {
-                phis[h].args.iter().any(|&(p, hi)| {
-                    p == pred && lanes_within(f, (restored(f, lo), restored(f, hi)), of, seen)
+            // an input of an earlier turn would be a part of an earlier `of`
+            settled(f, of, block)
+                && phis[index].args.iter().all(|&(pred, lo)| {
+                    phis[h].args.iter().any(|&(p, hi)| {
+                        p == pred && lanes_within(f, (restored(f, lo), restored(f, hi)), of, seen)
+                    })
                 })
-            })
         }
         (ValDef::Inst { block, index }, ValDef::Inst { block: b, index: h })
             if (b, h) == (block, index) =>
@@ -780,13 +1134,42 @@ fn lanes_within(f: &Func, e: Exec, of: Exec, seen: &mut Vec<Exec>) -> bool {
     held
 }
 
-/// A discarded inactive value must never be observed after EXEC widens. Follow phi
-/// readers as well: a join can preserve the value until a later vector instruction.
-/// A later whole write covers the value in its own lanes: a reader within that write's
-/// EXEC sees the new value, not the discarded one. The cover is lost across a phi where
-/// its EXEC could be computed again.
-fn discard_old(f: &Func) -> Vec<bool> {
-    discard_old_with(f, &mut ExecMemo::default())
+/// `lanes_within` for a wave32 mask: one dword, the high half of `of` being a constant.
+fn lanes_within32(f: &Func, lo: Val, of: Exec, seen: &mut Vec<Exec>) -> bool {
+    let mut mask = |s: Src| lanes_within(f, (restored(f, s), Src::Const(u32::MAX)), of, &mut *seen);
+    match f.vals[lo.0 as usize].def {
+        ValDef::Arg => false,
+        // an input of an earlier turn would be a part of an earlier `of`
+        ValDef::Phi { block, index } => {
+            settled(f, of, block) && f.blocks[block].phis[index].args.iter().all(|a| mask(a.1))
+        }
+        ValDef::Inst { block, index } => {
+            let i = &f.blocks[block].insts[index];
+            if !i.instr.wave32 {
+                return false;
+            }
+            let name = i.instr.name();
+            let at = i.dsts.iter().position(|d| d.1 == lo);
+            if name.starts_with("v_cmpx_") {
+                return exec_src(f, i).is_some_and(|e| mask(e.0));
+            }
+            // the mask itself, not the SCC; a `*_saveexec` saves the old EXEC first
+            if at != Some(usize::from(name.contains("_saveexec_"))) {
+                return false;
+            }
+            let mut src = |n: usize| match i.srcs.get(n).map(Vec::as_slice) {
+                Some(&[s]) => mask(s),
+                _ => false,
+            };
+            match name {
+                "s_and_b32" => src(0) || src(1),
+                "s_andn2_b32" | "s_andn2_saveexec_b32" => src(0),
+                "s_or_b32" | "s_xor_b32" => src(0) && src(1),
+                "s_and_saveexec_b32" => src(0) || exec_src(f, i).is_some_and(|e| mask(e.0)),
+                _ => false,
+            }
+        }
+    }
 }
 
 /// What `discard_old` computes once per EXEC domain instead of once per value that reaches
@@ -808,13 +1191,27 @@ struct ExecMemo {
     searches_run: usize,
 }
 
+/// A discarded inactive value must never be observed after EXEC widens. Follow phi
+/// readers as well: a join can preserve the value until a later vector instruction.
+/// A later whole write covers the value in its own lanes: a reader within that write's
+/// EXEC sees the new value, not the discarded one. The cover is lost across a phi where
+/// its EXEC could be computed again.
 fn discard_old_with(f: &Func, memo: &mut ExecMemo) -> Vec<bool> {
-    enum Reader {
-        Inst(usize, usize),
-        Phi(usize, Val),
-        Old(usize, usize, Val),
-        Term,
-    }
+    let readers = readers_of(f);
+    (0..f.vals.len())
+        .map(|n| unread(f, &readers, memo, Val(n as u32), None))
+        .collect()
+}
+
+enum Reader {
+    Inst(usize, usize),
+    Phi(usize, Val),
+    Old(usize, usize, Val),
+    Term,
+}
+
+/// Everything that reads each value, by value.
+fn readers_of(f: &Func) -> Vec<Vec<Reader>> {
     let mut readers: Vec<Vec<Reader>> = (0..f.vals.len()).map(|_| Vec::new()).collect();
     let mut add = |s: Src, reader| {
         if let Src::Val(v) = s {
@@ -847,101 +1244,142 @@ fn discard_old_with(f: &Func, memo: &mut ExecMemo) -> Vec<bool> {
             }
         }
     }
+    readers
+}
+
+/// Lanes of a register that hold a value nothing may read: those a vector instruction of
+/// `at` (block, index) wrote under `exec`, seen past the phis of the blocks `crossed`.
+struct Stale<'a> {
+    exec: Exec,
+    at: (usize, usize),
+    crossed: &'a [usize],
+}
+
+/// No instruction reads a lane that the one defining `v` left out (`stale`: that it left out
+/// and that is one of the stale ones), through copies of the old value and phis.
+fn unread(
+    f: &Func,
+    readers: &[Vec<Reader>],
+    memo: &mut ExecMemo,
+    v: Val,
+    stale: Option<&Stale>,
+) -> bool {
     let inst = |b: usize, k: usize| &f.blocks[b].insts[k];
-    f.vals
-        .iter()
-        .enumerate()
-        .map(|(n, info)| {
-            let ValDef::Inst { block, index } = info.def else {
-                return false;
-            };
-            let produced = *memo
-                .exec
-                .entry((block, index))
-                .or_insert_with(|| exec_src(f, inst(block, index)));
-            // the values that may hold a discarded lane, with the writes that covered some
-            let mut pending: Vec<(Val, Vec<Exec>)> = vec![(Val(n as u32), Vec::new())];
-            let mut queued: HashSet<(Val, Vec<Exec>)> = HashSet::default();
-            queued.insert(pending[0].clone());
-            let mut k = 0;
-            let mut found = Vec::new();
-            loop {
-                pending.append(&mut found);
-                let Some((v, covers)) = pending.get(k) else {
-                    break;
-                };
-                let v = *v;
-                k += 1;
-                if k > 1024 {
-                    return false;
-                }
-                for reader in &readers[v.0 as usize] {
-                    let next = match *reader {
-                        Reader::Inst(b, k) => {
-                            let read = *memo
-                                .exec
-                                .entry((b, k))
-                                .or_insert_with(|| exec_src(f, inst(b, k)));
-                            let ExecMemo {
-                                lineage: lineages,
-                                within,
-                                lineages_built,
-                                searches_run,
-                                ..
-                            } = &mut *memo;
-                            let ex = lineages.entry(read).or_insert_with(|| {
-                                *lineages_built += 1;
-                                lineage(f, read)
-                            });
-                            if !ex.within(produced)
-                                && !covers.iter().chain(&produced).any(|&c| {
-                                    ex.within(Some(c))
-                                        || read.is_some_and(|e| {
-                                            *within.entry((e, c)).or_insert_with(|| {
-                                                *searches_run += 1;
-                                                lanes_within(f, e, c, &mut Vec::new())
-                                            })
-                                        })
+    let ValDef::Inst { block, index } = f.vals[v.0 as usize].def else {
+        return false;
+    };
+    let produced = *memo
+        .exec
+        .entry((block, index))
+        .or_insert_with(|| exec_src(f, inst(block, index)));
+    // the values that may hold a discarded lane, with the writes that covered some
+    let first = match stale {
+        // past a phi where its mask can be computed again, the first write covers nothing
+        Some(_) => produced.into_iter().collect(),
+        None => Vec::new(),
+    };
+    let always = produced.filter(|_| stale.is_none());
+    let mut pending: Vec<(Val, Vec<Exec>)> = vec![(v, first)];
+    let mut queued: HashSet<(Val, Vec<Exec>)> = HashSet::default();
+    queued.insert(pending[0].clone());
+    // the writes that ended every stale lane, and the phis met on the way
+    let mut ended: Vec<Exec> = Vec::new();
+    let mut joins: Vec<usize> = Vec::new();
+    let mut k = 0;
+    let mut found = Vec::new();
+    loop {
+        pending.append(&mut found);
+        let Some((v, covers)) = pending.get(k) else {
+            break;
+        };
+        let v = *v;
+        k += 1;
+        if k > 1024 {
+            return false;
+        }
+        for reader in &readers[v.0 as usize] {
+            let next = match *reader {
+                Reader::Inst(b, k) => {
+                    let read = *memo
+                        .exec
+                        .entry((b, k))
+                        .or_insert_with(|| exec_src(f, inst(b, k)));
+                    let ExecMemo {
+                        lineage: lineages,
+                        within,
+                        lineages_built,
+                        searches_run,
+                        ..
+                    } = &mut *memo;
+                    let ex = lineages.entry(read).or_insert_with(|| {
+                        *lineages_built += 1;
+                        lineage(f, read)
+                    });
+                    if !(stale.is_none() && ex.within(produced))
+                        && !covers.iter().chain(&always).any(|&c| {
+                            ex.within(Some(c))
+                                || read.is_some_and(|e| {
+                                    *within.entry((e, c)).or_insert_with(|| {
+                                        *searches_run += 1;
+                                        lanes_within(f, e, c, &mut Vec::new())
+                                    })
                                 })
-                            {
-                                return false;
-                            }
+                        })
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+                Reader::Phi(b, v) => {
+                    if !joins.contains(&b) {
+                        joins.push(b);
+                    }
+                    let mut kept = covers.clone();
+                    kept.retain(|&c| {
+                        *memo
+                            .settled
+                            .entry((c, b))
+                            .or_insert_with(|| settled(f, c, b))
+                    });
+                    (v, kept)
+                }
+                Reader::Old(b, k, v) => {
+                    let i = inst(b, k);
+                    let mut kept = covers.clone();
+                    let whole = *memo
+                        .whole
+                        .entry((b, k))
+                        .or_insert_with(|| exec_src(f, i).filter(|_| whole_write(i)));
+                    if let Some(e) = whole {
+                        if stale.is_some_and(|s| {
+                            computed_above(f, e, s.at)
+                                && *memo.within.entry((s.exec, e)).or_insert_with(|| {
+                                    memo.searches_run += 1;
+                                    lanes_within(f, s.exec, e, &mut Vec::new())
+                                })
+                        }) {
+                            ended.push(e);
                             continue;
                         }
-                        Reader::Phi(b, v) => {
-                            let mut kept = covers.clone();
-                            kept.retain(|&c| {
-                                *memo
-                                    .settled
-                                    .entry((c, b))
-                                    .or_insert_with(|| settled(f, c, b))
-                            });
-                            (v, kept)
+                        if !kept.contains(&e) {
+                            kept.push(e);
                         }
-                        Reader::Old(b, k, v) => {
-                            let i = inst(b, k);
-                            let mut kept = covers.clone();
-                            let whole = *memo
-                                .whole
-                                .entry((b, k))
-                                .or_insert_with(|| exec_src(f, i).filter(|_| whole_write(i)));
-                            if let Some(e) = whole {
-                                if !kept.contains(&e) {
-                                    kept.push(e);
-                                }
-                            }
-                            (v, kept)
-                        }
-                        Reader::Term => return false,
-                    };
-                    if queued.insert(next.clone()) {
-                        found.push(next);
                     }
+                    (v, kept)
                 }
+                Reader::Term => return false,
+            };
+            if queued.insert(next.clone()) {
+                found.push(next);
             }
-            true
-        })
-        .collect()
+        }
+    }
+    // The mask of a write that ended the stale lanes is still the one they were a part of:
+    // it is computed above their write and above every phi between the two.
+    let crossed = stale.map_or(&[][..], |s| s.crossed);
+    ended
+        .iter()
+        .all(|&e| joins.iter().chain(crossed).all(|&b| settled(f, e, b)))
 }
 
 /// The EXEC `i` runs under, each half named by the value it was saved or restored from.
@@ -1704,9 +2142,10 @@ impl CodeValues {
                 vexec: Vec::new(),
             });
         }
+        let mut memo = ExecMemo::default();
         let mut this = Self {
             tainted: vec![false; f.vals.len()],
-            discard_old: discard_old(f),
+            discard_old: discard_old_with(f, &mut memo),
             olds: HashMap::default(),
             kinds: vec![None; f.vals.len()],
             assumed: vec![false; f.vals.len()],
@@ -1714,10 +2153,15 @@ impl CodeValues {
             vexec: vec![None; f.vals.len()],
         };
         let may = may_hold_code(f);
+        let mut unread_past = Unread {
+            readers: readers_of(f),
+            holders: Holders::new(f),
+            memo,
+        };
         let mut olds = HashMap::default();
         for i in f.blocks.iter().flat_map(|b| &b.insts) {
             for a in i.imps.iter().filter(|a| old_value(i, a)) {
-                let all = old_sources(f, &may, i, a);
+                let all = old_sources(f, &may, i, a, &mut unread_past);
                 if all != [a.1] {
                     let dst = i.dsts.iter().find(|d| d.0 == a.0).unwrap().1;
                     olds.insert(dst, all);
@@ -2778,6 +3222,75 @@ mod tests {
             assert!(lineage(&f, *read).within(execs[0]), "{read:?}");
         }
         assert!(!lineage(&f, execs[0]).within(execs[1]));
+    }
+
+    #[test]
+    fn pc_relative_wave32_masks_are_parts_of_the_ones_they_narrow() {
+        let lines = [
+            "v_mbcnt_lo_u32_b32 v2, -1, 0",
+            "v_cmp_gt_u32 vcc_lo, 9, v2",
+            "s_and_saveexec_b32 s10, vcc_lo",
+            "v_mov_b32 v1, s8", // 0: the outer mask
+            "s_mov_b32 s11, exec_lo",
+            "v_cmpx_gt_i32 4, v2",
+            "v_mov_b32 v1, s8", // 1: a compare of it
+            "s_and_b32 exec_lo, s12, s11",
+            "v_mov_b32 v1, s8", // 2: an AND with its saved copy
+            "s_andn2_b32 exec_lo, s11, exec_lo",
+            "v_mov_b32 v1, s8", // 3: the rest of it
+            "s_or_b32 exec_lo, exec_lo, s12",
+            "v_mov_b32 v1, s8", // 4: with lanes of another mask
+            "s_andn2_b32 exec_lo, s12, s11",
+            "v_mov_b32 v1, s8", // 5: another mask without it
+        ];
+        let f = pc_func32(&lines, &[], 1);
+        let execs: Vec<_> = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| i.instr.name() == "v_mov_b32")
+            .map(|i| exec_src(&f, i).unwrap())
+            .collect();
+        let within: Vec<_> = execs
+            .iter()
+            .map(|&e| lanes_within(&f, e, execs[0], &mut Vec::new()))
+            .collect();
+        assert_eq!(within, [true, true, true, true, false, false]);
+        assert!(!lanes_within(&f, execs[0], execs[1], &mut Vec::new()));
+    }
+
+    #[test]
+    fn pc_relative_masks_of_an_earlier_turn_are_no_part_of_this_one() {
+        // s20 holds the mask of the turn before, which is another one than this turn's
+        let lines = [
+            "s_mov_b32 s20, 0",
+            "v_mov_b32 v3, s20",
+            "v_cmp_gt_u32 vcc_lo, s10, v2",
+            "s_and_saveexec_b32 s13, vcc_lo",
+            "s_mov_b32 s20, exec_lo",
+            "v_mov_b32 v1, s8",
+            "s_mov_b32 exec_lo, s13",
+            "s_add_i32 s10, s10, 1",
+            "s_cmp_eq_u32 s10, 2",
+            "s_cbranch_scc0 -9",
+        ];
+        let f = pc_func32(&lines, &[], 1);
+        let held = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.phis)
+            .find(|p| p.reg == Reg::S(20))
+            .expect("a loop phi");
+        let turn = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| i.instr.name() == "v_mov_b32")
+            .nth(1)
+            .and_then(|i| exec_src(&f, i))
+            .unwrap();
+        let before = (Src::Val(held.dst), Src::Const(u32::MAX));
+        assert!(!lanes_within(&f, before, turn, &mut Vec::new()));
     }
 
     #[test]

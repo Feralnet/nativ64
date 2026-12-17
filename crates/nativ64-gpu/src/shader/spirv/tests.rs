@@ -2069,6 +2069,86 @@ fn pc_relative_global_loads_drop_old_code_lanes_a_later_write_covers() {
     assert!(e.to_string().contains("PC-relative"), "{e}");
 }
 
+/// A wave32 table address built in lanes 0 to 3 of the lanes `outer` selects. A number then
+/// overwrites its high half in some of those lanes only, and another one under `last` before
+/// every lane reads the register.
+fn pc_ended(outer: &'static str, last: &[&'static str]) -> Func {
+    let lines = [
+        &[
+            "s_add_u32 s6, s6, 0x100",
+            "s_addc_u32 s7, s7, 0",
+            "v_mbcnt_lo_u32_b32 v2, -1, 0",
+            "v_mov_b32 v6, s8",
+            "s_mov_b32 s12, exec_lo",
+            outer,
+            "s_and_saveexec_b32 s13, vcc_lo",
+            "s_mov_b32 s14, exec_lo",
+            "v_cmpx_gt_u32 4, v2",
+            "v_lshlrev_b32 v3, 2, v2",
+            "v_add_co_u32 v5, vcc_lo, v3, s6",
+            "v_add_co_ci_u32 v6, vcc_lo, s7, 0, vcc_lo",
+            "global_load_dword v5, v[5:6], off",
+            "s_mov_b32 exec_lo, s14",
+            "v_cmpx_lt_u32 1, v2",
+            "v_mov_b32 v6, s9",
+            "v_mov_b32 v9, v6",
+        ][..],
+        last,
+        &["s_mov_b32 exec_lo, s12", "v_mov_b32 v8, v6"],
+    ]
+    .concat();
+    pc_func32(&lines, &[], 9)
+}
+
+#[test]
+fn pc_relative_global_loads_end_the_address_where_all_its_lanes_are_written() {
+    let last = ["s_mov_b32 exec_lo, s14", "v_mov_b32 v6, s10"];
+    // lane 0 held the address, then the last number; or was never in the outer mask
+    for (outer, want) in [
+        ("v_cmp_gt_u32 vcc_lo, 9, v2", 13),
+        ("v_cmp_lt_u32 vcc_lo, 0, v2", 11),
+    ] {
+        let f = pc_ended(outer, &last);
+        let p = translate(&f, &structure(&f).unwrap()).unwrap();
+        validate(&p.words);
+        on_gpu(
+            &runner(&p),
+            &p,
+            &[],
+            &[(Reg::S(8), 11), (Reg::S(9), 12), (Reg::S(10), 13)],
+            &[((Reg::V(8), false), want)].into(),
+        );
+    }
+    for last in [
+        // lanes 0 and 1 still hold it
+        &[][..],
+        // lane 0 does
+        &[
+            "s_mov_b32 exec_lo, s14",
+            "v_cmpx_lt_u32 0, v2",
+            "v_mov_b32 v6, s10",
+        ],
+        // the accumulator reads it first
+        &["s_mov_b32 exec_lo, s14", "v_fmac_f32 v6, s10, v2"],
+        // a reader between the two
+        &[
+            "s_mov_b32 exec_lo, s14",
+            "v_mov_b32 v10, v6",
+            "v_mov_b32 v6, s10",
+        ],
+        // another mask than the one the address was built in
+        &[
+            "s_mov_b32 exec_lo, s12",
+            "v_cmpx_gt_u32 s11, v2",
+            "v_mov_b32 v6, s10",
+        ],
+    ] {
+        let f = pc_ended("v_cmp_gt_u32 vcc_lo, 9, v2", last);
+        let e = module_of(&f).expect_err("a lane may keep the address");
+        assert!(e.to_string().contains("PC-relative"), "{last:?}: {e}");
+    }
+}
+
 /// A per-lane table address built before a loop and rebuilt at the end of each trip, which the
 /// table read at the loop's head overwrites: the lanes EXEC leaves out never held it, on any
 /// trip, so the old value of the read reaches back through the address phi to the register's
