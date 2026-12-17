@@ -602,7 +602,9 @@ operations in `spirv/emit.rs` and `spirv/emit/stage.rs`):
   lanes of one value. Modelled: `s_mov exec, const`, DPP16 (quad, row shifts / rotates /
   mirrors / share / xmask) and DPP8, `v_permlane(x)16`, `v_readlane` at a constant lane,
   `v_readfirstlane`, add / min / max (u32, i32, f32) and and / or / xor, and the
-  inclusive-minus-own subtraction. A value read after the section must be a `Reduce`,
+  inclusive-minus-own subtraction. A 64-bit add (`v_add_co_u32`, `v_add_co_ci_u32`) is modelled
+  for its low dword only, which is the 32-bit sum of the low dwords: a program that reads the
+  high dword or a carry after the section is refused. A value read after the section must be a `Reduce`,
   `InclusiveScan` or `ExclusiveScan` of its input over all lanes: it becomes
   `OpGroupNonUniform*` (`LaneUse::WaveOut`) and the rest of the lane-crossing instructions are
   dropped (`WaveSkip`). The input must be defined inside the section, before its use (the
@@ -635,7 +637,9 @@ operations in `spirv/emit.rs` and `spirv/emit/stage.rs`):
   of a mask with zero or with a mask = `Any` / `All`. In a program that reads the console lane
   index, the three that number host lanes stay refused. A spill slot may hold a lane mask (the
   lane's bit); each `v_readlane` takes the kind of the writes it can see, so a compiler may
-  reuse a lane for both kinds (a read that may see both refuses the VGPR).
+  reuse a lane for both kinds (a read that may see both refuses the VGPR). `v_movrels` lists
+  every VGPR above its base as read; that does not disqualify a slot which `v_readlane` reads
+  back, since only an index outside its array (undefined in the source) can reach it.
 - **Reductions read at one lane**. A wave64 reduction ends with the halves combined in the upper
   lanes only (`v_readlane` of lane 0, then `v_or_b32 v, s, v`), and the program reads lane 63 once
   EXEC is back. The section is accepted when every read outside it is a `v_readlane` at a constant
@@ -2943,7 +2947,9 @@ called for compute programs that contain an implicit-derivative sample): every
 invocation of the host subgroup takes it on `any(bit)`, which is exactly the
 console's EXEC branch semantics, so every member of a quad reaches the sample
 while the result write stays under `active`. Each host subgroup decides alone, so
-no exchange between the halves of a wave64 is needed. When a region has such an
+no exchange between the halves of a wave64 is needed. A mask built by a compare inside the
+region is the lanes' own bits once no lane-wise branch is left in it, and a lane read at a scalar
+index is accepted when the subgroup is the wave. When a region has such an
 instruction, the branch stays a lane branch and the sample is refused. An EXEC
 test (`s_cbranch_execz/execnz`) is promoted on any host subgroup: the
 invocations it leaves out have no console EXEC bit and run nothing in the region.
