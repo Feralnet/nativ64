@@ -387,6 +387,8 @@ pub struct GpuMemory<'g> {
     /// Boundaries of host mappings learnt from refused imports, until memory there changes: no
     /// import crosses one.
     cuts: BTreeSet<usize>,
+    /// The addresses whose estimated span was logged as cut at an allocation border.
+    cut_spans: BTreeSet<usize>,
     /// The text of `/proc/self/maps` read for a refusal, kept until the next `sync` so that a
     /// frame of refusals reads it once (it is a long file on a title with many mappings).
     maps: Option<String>,
@@ -419,6 +421,7 @@ impl<'g> GpuMemory<'g> {
             imports: BTreeMap::new(),
             refused: BTreeSet::new(),
             cuts: BTreeSet::new(),
+            cut_spans: BTreeSet::new(),
             maps: None,
             retired: Vec::new(),
             pool_runs: HashMap::default(),
@@ -722,12 +725,36 @@ impl<'g> GpuMemory<'g> {
         });
         let room = cut_around(&self.cuts, at, (at, at.saturating_add(room))).1 - at;
         let len = span.min(room as u64).max(1);
-        if len > 1 {
-            if let Some(m) = self.translate(va, len) {
-                return Some(m);
-            }
+        let mapped = match (len > 1).then(|| self.translate(va, len)).flatten() {
+            Some(m) => Some(m),
+            None => self.translate(va, 1),
+        };
+        if estimate && mapped.is_some() {
+            self.note_cut_span(at, span);
         }
-        self.translate(va, 1)
+        mapped
+    }
+
+    /// Logs, once per address, an estimated span from `at` left short at the end of its
+    /// allocation while the next one follows it, committed: a shader reading further faults.
+    fn note_cut_span(&mut self, at: usize, span: u64) {
+        // the cheap test first: nearly every span is whole
+        if self.reach(at as u64) >= span || self.cut_spans.contains(&at) {
+            return;
+        }
+        let Some((_, border)) = table::committed_span(at, at.saturating_add(1)) else {
+            return;
+        };
+        let cut = ((border - at) as u64) < span
+            && self.reach(at as u64) <= (border - at) as u64
+            && table::committed_span(at, border.saturating_add(1)).is_some_and(|(_, e)| e > border);
+        if cut {
+            self.cut_spans.insert(at);
+            eprintln!(
+                "nativ64-gpu: GPU memory: root descriptor {at:#x}: estimated span cut at the \
+                 allocation border {border:#x}, the next allocation is committed"
+            );
+        }
     }
 
     /// Makes `at..end` reachable when it lies in pool pages of device memory: the span of
@@ -1803,6 +1830,9 @@ mod tests {
         // nobody said the buffer is that long: the neighbour stays out
         m.translate_span(at, ROOT_DESCRIPTOR_SPAN).unwrap();
         assert_eq!(m.reach(at), 0x20000 - 0x100);
+        // the cut is noted once, for this address only
+        m.translate_span(at, ROOT_DESCRIPTOR_SPAN).unwrap();
+        assert_eq!(m.cut_spans, BTreeSet::from([at as usize]));
         // so freeing the neighbour leaves the import
         table::release(b).unwrap();
         m.sync();

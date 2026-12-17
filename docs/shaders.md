@@ -1172,6 +1172,15 @@ u32 user_high[30]   user dwords 32..61 (compute parameters past the user SGPRs, 
 It reaches the shader as a push constant holding its device address (8 bytes; BDA is already
 required by our backend). A user SGPR read is `user_data[i]`.
 
+**Extent of a root descriptor.** A root descriptor is an address with no length: the backend
+imports an estimated span from it, which stops at the end of the allocation holding the address,
+even when the next allocation is adjacent and committed (an import over both would pin the
+neighbour on a guess, and go when it is freed). Known limit: a shader reading past that border,
+through a buffer lying on the two allocations and bound by a root descriptor, may fault the GPU
+unless another import (a descriptor table, a pointer with a size) covers it. Each such address is
+logged once (`estimated span cut at the allocation border`); `NATIV64_VA_LOG=1` names the
+address of a fault.
+
 **Compute user data past 16.** When a compute layout puts parameters at user dword 16
 or later and has no row at dwords 0-1, `s[0:1]` is the address of the spilled user data:
 byte zero names user dword 16, with the address's high dword optionally masked to 40 bits.
