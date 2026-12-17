@@ -83,10 +83,20 @@ documented behaviour and synthetic inputs, not against one program.
 
 Figures and how to regenerate the card: [`docs/status.md`](docs/status.md).
 
-Early, and **not playable yet**. A title boots and its 3D world now renders — sky, horizon,
-city lights, props and characters — but lighting is still wrong (teal surfaces), and 60 fps is
-not reached yet. An assert that killed about 1 run in 3 is gone over 3 runs since the shader
-translation cache keeps a full run (8 GiB on disk).
+Early, and **not playable yet**, but the picture is coming together. A title boots, plays its
+opening scenes in 3D and reaches its first playable area, where the camera and the character
+answer to a gamepad. The last steps (2026-12-17, ray tracing off):
+
+- **Walls and buildings are there.** Whole surfaces were missing because the backend read too
+  little of some descriptor heaps and buffers; streets and buildings now draw.
+- **Characters draw**, clothes and hair included. Close up, the skin of the face is still missing.
+- **What is still wrong**, and being worked on: teal light on NVIDIA cards, squares in the sky,
+  trails behind moving objects, some materials drawn black.
+- **Stability and speed.** An assert of the title still stops some runs during the opening scenes.
+  The 3D scenes run at less than one frame per second on an RTX 2070: a correct picture comes
+  first, speed after.
+
+How it is built:
 
 - **Boots natively.** A native PE loader (`nativ64-run`, [`docs/loader.md`](docs/loader.md))
   maps the executable and its package DLLs, resolves imports, sets up the TEB/PEB, TLS and
@@ -97,7 +107,7 @@ translation cache keeps a full run (8 GiB on disk).
   snapshot; [refresh the map](docs/import-map.md#readme-chart) for current coverage.
 - **GPU layer.** `nativ64-gpu` implements the console's Direct3D 12 interface as recorded
   commands replayed on **Vulkan 1.3** (own backend, no vkd3d), with a Wayland swapchain
-  ([`docs/gpu.md`](docs/gpu.md)); its test suite is at **1,390 passing, 0 failing**.
+  ([`docs/gpu.md`](docs/gpu.md)); its test suite is at **1,448 passing, 0 failing**.
 - **Own shader translator.** RDNA2 (GFX10) programs become SPIR-V, including compute, mesh,
   pixel and vertex stages. At `f258671f` (subgroup 32), **18,755 of 19,101 programs** translate
   and pass `spirv-val`; by stage at `57c036c9` (18,751): **2,572 of 2,734 compute, 6,591 of
@@ -106,7 +116,8 @@ translation cache keeps a full run (8 GiB on disk).
 - **Memory budget.** At **1080p**, the goal is **under 10 GB RAM and 4 GB VRAM**; runs are
   capped at 10 GB of RAM.
 
-Next: correct 3D rendering, run stability, then speed and memory use.
+Next: a clean picture without ray tracing, run stability, then speed and memory use, then ray
+tracing.
 
 <details>
 <summary>Historical import-map coverage cards</summary>

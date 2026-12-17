@@ -1,7 +1,7 @@
 {
   "title": "nativ64 pipeline status",
-  "date": "2026-12-14",
-  "revision": "57c036c9",
+  "date": "2026-12-17",
+  "revision": "d27c5184",
   "stages": [
     {
       "title": "Game code",
@@ -50,15 +50,16 @@
         "label": "all programs",
         "done": 18751,
         "total": 19101
-      }
+      },
+      "note": "Corpus measured at 57c036c9"
     },
     {
       "title": "GPU backend test suite",
       "bars": [
         {
           "label": "tests passing",
-          "done": 1390,
-          "total": 1390
+          "done": 1448,
+          "total": 1448
         }
       ],
       "note": "0 failures"
@@ -70,8 +71,8 @@
     },
     {
       "title": "On screen",
-      "status": "The 3D world renders in a title: sky, horizon, city lights, props and characters; lighting still wrong (teal surfaces)",
-      "note": "An assert that killed about 1 run in 3 is gone over 3 runs (translation cache keeps a full run, 8 GiB on disk); 60 fps not reached yet"
+      "status": "Opening scenes in 3D, then the first playable area, played with a gamepad",
+      "note": "Not correct yet (teal light, close faces, sky squares), under 1 frame per second in 3D"
     }
   ]
 }
