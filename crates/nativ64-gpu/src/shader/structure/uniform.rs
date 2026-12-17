@@ -2092,6 +2092,8 @@ pub(super) fn slot_vgprs(
     let (mut good, mut bad) = (HashSet::default(), HashSet::default());
     // (vgpr, lane, the value read, the result) of each `v_readlane` of a candidate
     let mut reads: Vec<(u16, u8, Val, Val)> = Vec::new();
+    // the VGPRs a relative read (`v_movrels`) can reach above its base
+    let mut reached: HashSet<u16> = HashSet::default();
     let vgpr = |r: Reg| match r {
         Reg::V(k) => Some(k),
         _ => None,
@@ -2146,7 +2148,23 @@ pub(super) fn slot_vgprs(
                 continue;
             }
             bad.extend(inst.dsts.iter().filter_map(|d| vgpr(d.0)));
-            bad.extend(inst.imps.iter().filter_map(|d| vgpr(d.0)));
+            // `v_movrels v, v[base]` reads `v[base + M0]`: the IR lists every VGPR above the
+            // base. A source array never holds a spill slot, so a slot is only reached by an
+            // index out of the array's bounds, where the program's value is undefined.
+            let base = (n == "v_movrels_b32")
+                .then(|| match inst.srcs.first().and_then(|w| w.first()) {
+                    Some(Src::Val(x)) => vgpr(reg_of(x)),
+                    _ => None,
+                })
+                .flatten();
+            for k in inst.imps.iter().filter_map(|d| vgpr(d.0)) {
+                let old_dst = inst.dsts.iter().any(|d| vgpr(d.0) == Some(k));
+                if !old_dst && base.is_some_and(|b| k > b) {
+                    reached.insert(k);
+                } else {
+                    bad.insert(k);
+                }
+            }
             for s in inst.srcs.iter().flatten() {
                 if let Src::Val(x) = s {
                     bad.extend(vgpr(reg_of(x)));
@@ -2154,6 +2172,13 @@ pub(super) fn slot_vgprs(
             }
         }
     }
+    // a slot a relative read reaches must be read back as one (`v_readlane`): what is only
+    // written by lane and then read relatively is no spill
+    bad.extend(
+        reached
+            .into_iter()
+            .filter(|k| !reads.iter().any(|r| r.0 == *k)),
+    );
     let mut masks = Vec::new();
     for (k, lane, from, result) in reads {
         match slot_kinds(f, m, from, lane) {

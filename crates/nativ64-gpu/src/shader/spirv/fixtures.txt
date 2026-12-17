@@ -3159,3 +3159,11 @@ ff000c4a64000000	v_add_nc_u32 v6, 100, v0
 001070e001090380	buffer_store_dword v9, v1, s[12:15], 0 offen
 01820181	s_add_i32 s1, s1, 2
 0102127e	v_mov_b32 v9, s1
+0200c4d488000200	v_cmp_gt_u32 s2, 8, v0
+8b02047e	v_mov_b32 v2, 11
+9602067e	v_mov_b32 v3, 22
+8103fcbe	s_mov_b32 m0, 1
+043c94be	s_and_saveexec_b32 s20, s4
+050061d702000100	v_writelane_b32 v5, s2, 0
+040060d705010100	v_readlane_b32 s4, v5, 0
+ff0e0e4a64000000	v_add_nc_u32 v7, 100, v7

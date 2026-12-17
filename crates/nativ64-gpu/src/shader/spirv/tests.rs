@@ -10175,6 +10175,44 @@ pub(crate) mod stage {
         }
     }
 
+    /// ISA: `v_writelane_b32` keeps a lane mask (lanes 0..8) in lane 0 of v5,
+    /// `v_movrels_b32 v7, v2` with M0 = 1 reads v3 (22) and `v_readlane_b32` gives the mask
+    /// back: lanes 0..8 store 122, the others 22. The relative read lists v5 among the
+    /// VGPRs it may reach, which must not stop v5 from being a spill slot.
+    #[test]
+    fn a_mask_spill_beside_a_relative_read_runs_on_the_gpu() {
+        let mut lines = CS_BUFFER.to_vec();
+        lines.extend([
+            "v_lshlrev_b32 v1, 2, v0",
+            "v_cmp_gt_u32 s2, 8, v0",
+            "v_writelane_b32 v5, s2, 0",
+            "v_mov_b32 v2, 11",
+            "v_mov_b32 v3, 22",
+            "s_mov_b32 m0, 1",
+            "v_movrels_b32 v7, v2",
+            "v_readlane_b32 s4, v5, 0",
+            "s_and_saveexec_b32 s20, s4",
+            "v_add_nc_u32 v7, 100, v7",
+            "s_mov_b32 exec_lo, s20",
+            "buffer_store_dword v7, v1, s[12:15], 0 offen",
+        ]);
+        let mut c = CsSpec::new(4 << 1, [32, 1, 1]);
+        c.flags = 0xa0020;
+        let t = io::translate_stage(&cs_blob(&lines, &c), &[], None, 32)
+            .unwrap_or_else(|e| panic!("{e}"));
+        validate(&t.words);
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if g.subgroups.full_size(32).is_err() {
+            return;
+        }
+        let out = g.run_stage_full(&t.words, [1, 1, 1], 32, 32).unwrap();
+        for (lane, got) in out.iter().enumerate() {
+            let want = if lane < 8 { 122 } else { 22 };
+            assert_eq!(*got, want, "lane {lane}");
+        }
+    }
+
     #[test]
     fn a_quad_swizzle_keeps_a_derivative_branch_subgroup_wide() {
         use crate::shader::spirv::Host;
