@@ -62,7 +62,6 @@ pub struct Addresser<'a> {
     thick: bool,
     block_bytes: u64,
     blocks_x: u64,
-    blocks_y: u64,
 }
 
 impl<'a> Addresser<'a> {
@@ -88,7 +87,6 @@ impl<'a> Addresser<'a> {
             thick: layout.thick,
             block_bytes: layout.mode.block_bytes(),
             blocks_x: u64::from(m.pitch / p.block[0]),
-            blocks_y: u64::from(m.rows / p.block[1]),
         })
     }
 
@@ -97,22 +95,23 @@ impl<'a> Addresser<'a> {
     pub fn offset(&self, x: u32, y: u32, layer: u32) -> u64 {
         let (p, m) = (self.plane, self.mip);
         let e = u64::from(p.element_bytes);
-        let slice = if self.thick { 0 } else { u64::from(layer) };
-        let start = p.offset + slice * p.slice_size;
+        // a thick level stores its whole mip chain per depth slab (addrlib's macro block
+        // offset), so the slab index strides by one whole chain of `block[2]` slices
+        let start = if self.thick {
+            p.offset + u64::from(layer / p.block[2]) * p.slice_size * u64::from(p.block[2])
+        } else {
+            p.offset + u64::from(layer) * p.slice_size
+        };
         let Some(eq) = &self.eq else {
             return start + m.offset + (u64::from(y) * u64::from(m.pitch) + u64::from(x)) * e;
         };
-        let [bw, bh, bd] = p.block;
+        let [bw, bh, _] = p.block;
         let (inside, block) = match m.tail {
-            // the tail levels sit in the first block of the slice (of each depth block)
-            Some(t) => (
-                (x + t.x, y + t.y),
-                if self.thick { u64::from(layer / bd) } else { 0 },
-            ),
+            // the tail levels sit in the first block of each depth slab
+            Some(t) => ((x + t.x, y + t.y), 0),
             None => {
-                let zb = if self.thick { u64::from(layer / bd) } else { 0 };
                 let (xb, yb) = (u64::from(x / bw), u64::from(y / bh));
-                ((x, y), (zb * self.blocks_y + yb) * self.blocks_x + xb)
+                ((x, y), yb * self.blocks_x + xb)
             }
         };
         let level = if m.tail.is_some() { 0 } else { m.offset };
@@ -147,25 +146,22 @@ impl Addresser<'_> {
     pub fn row(&self, y: u32, layer: u32) -> (u64, u32) {
         let (p, m) = (self.plane, self.mip);
         let e = u64::from(p.element_bytes);
-        let slice = if self.thick { 0 } else { u64::from(layer) };
-        let start = p.offset + slice * p.slice_size;
+        // a thick level stores its whole mip chain per depth slab (addrlib's macro block
+        // offset), so the slab index strides by one whole chain of `block[2]` slices
+        let start = if self.thick {
+            p.offset + u64::from(layer / p.block[2]) * p.slice_size * u64::from(p.block[2])
+        } else {
+            p.offset + u64::from(layer) * p.slice_size
+        };
         let Some(eq) = &self.eq else {
             return (start + m.offset + u64::from(y) * u64::from(m.pitch) * e, 0);
         };
-        let zb = if self.thick {
-            u64::from(layer / p.block[2])
-        } else {
-            0
-        };
         match m.tail {
-            Some(t) => (
-                start + zb * self.block_bytes,
-                eq.offset(self.xor, 0, y + t.y, layer),
-            ),
+            Some(t) => (start, eq.offset(self.xor, 0, y + t.y, layer)),
             None => {
                 let yb = u64::from(y / p.block[1]);
                 (
-                    start + m.offset + (zb * self.blocks_y + yb) * self.blocks_x * self.block_bytes,
+                    start + m.offset + yb * self.blocks_x * self.block_bytes,
                     eq.offset(self.xor, 0, y, layer),
                 )
             }
@@ -791,6 +787,9 @@ mod tests {
         round_trip(&desc(4, (40, 20, 10), 3, 28, 0x100 | 9, 0));
         round_trip(&desc(4, (33, 17, 9), 0, 61, 0x100 | 5, 0));
         round_trip(&desc(4, (16, 16, 16), 5, 54, 0x100 | 21, 0));
+        // several slabs: levels before the tail, and a tail deeper than a slab
+        round_trip(&desc(4, (64, 64, 32), 0, 28, 0x100 | 9, 0));
+        round_trip(&desc(4, (32, 64, 64), 0, 28, 0x100 | 9, 0));
         // thin blocks (Z_X, R_X)
         round_trip(&desc(4, (64, 64, 5), 3, 28, 0x100 | 27, 0));
         round_trip(&desc(4, (30, 20, 3), 1, 28, 0x100 | 24, 0));
@@ -833,6 +832,31 @@ mod tests {
                 assert!(at >= 65536, "mip {i}");
             }
         }
+    }
+
+    /// Expected numbers from addrlib (`ComputeSurfaceAddrFromCoordMacroTiled`): a slab of
+    /// thick blocks (16 slices for RGBA8 in 64KB_S) holds its whole mip chain, so depth slab
+    /// `n` starts `n` chains further, whatever the level. At a block's origin the offset
+    /// inside the block is 0.
+    #[test]
+    fn thick_slabs_store_their_whole_mip_chain() {
+        const B: u64 = 65536;
+        let at = |l: &Layout, mip, x, y, z| Addresser::new(l, 0, mip, 0).unwrap().offset(x, y, z);
+        // 64 x 64 x 32: per slab the tail block, mip 1 (1 block), mip 0 (4 blocks)
+        let l = Layout::new(&desc(4, (64, 64, 32), 7, 28, 0x100 | 9, 0)).unwrap();
+        assert_eq!(l.size, 2 * 6 * B);
+        assert_eq!(at(&l, 1, 0, 0, 0), B);
+        assert_eq!(at(&l, 0, 0, 0, 0), 2 * B);
+        assert_eq!(at(&l, 0, 0, 0, 16), 6 * B + 2 * B);
+        assert_eq!(at(&l, 0, 32, 32, 16), 6 * B + 5 * B);
+        // 32 x 64 x 64: mip 0 (2 blocks a slab), then a tail 32 slices deep, in two slabs
+        let l = Layout::new(&desc(4, (32, 64, 64), 7, 28, 0x100 | 9, 0)).unwrap();
+        let p = &l.planes[0];
+        assert!(p.mips[0].tail.is_none() && p.mips[1].tail.is_some());
+        assert_eq!(p.mips[1].depth, 32);
+        assert_eq!(l.size, 4 * 3 * B);
+        assert_eq!(at(&l, 0, 0, 0, 48), 3 * 3 * B + B);
+        assert_eq!(at(&l, 1, 0, 0, 16), 3 * B + at(&l, 1, 0, 0, 0));
     }
 
     #[test]

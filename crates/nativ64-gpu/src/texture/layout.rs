@@ -320,7 +320,9 @@ fn surface(
             }
             let (pitch, rows, depth) = (pow2_align(mw, bw), pow2_align(mh, bh), pow2_align(md, bd));
             let slice = u64::from(pitch) * u64::from(rows) * e;
-            mip_size[i as usize] = slice * u64::from(depth);
+            // a thick level keeps its whole mip chain inside one depth slab (addrlib's macro
+            // block offset), so a level's footprint in the chain is one slab deep at most
+            mip_size[i as usize] = slice * u64::from(depth.min(bd));
             chain += slice;
             out.push(plain(mw, mh, md, pitch, rows, 0));
         }
@@ -329,7 +331,7 @@ fn surface(
         let mut tail_depth = 0;
         if first_tail != mips {
             tail_depth = depth_of(first_tail);
-            offset = block_bytes * u64::from(pow2_align(tail_depth, bd)) / u64::from(bd);
+            offset = block_bytes * u64::from(pow2_align(tail_depth.min(bd), bd)) / u64::from(bd);
         }
         for i in (0..first_tail as usize).rev() {
             out[i].offset = offset;
@@ -338,7 +340,7 @@ fn surface(
         let mut pitch = tail_dim[0];
         let mut rows = tail_dim[1];
         let depth = if thick {
-            pow2_align(tail_depth, BLOCK_256_3D[index][2])
+            pow2_align(tail_depth.min(bd), BLOCK_256_3D[index][2])
         } else {
             1
         };
