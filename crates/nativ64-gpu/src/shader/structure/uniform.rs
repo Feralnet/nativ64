@@ -1088,44 +1088,53 @@ pub(super) fn exec_dom(f: &Func, inst: &Inst) -> Option<Dom> {
 /// operands is such, an `s_andn2` whose first operand is, or a move back of the copy a
 /// saveexec kept of such an EXEC.
 fn exec_narrows(f: &Func, m: &Masks, a: Val, b: Val) -> bool {
-    narrows_in(f, m, a, b, &mut HashSet::default(), &mut 4096)
+    let mut walk = Walk {
+        path: HashSet::default(),
+        budget: 4096,
+        dead: HashSet::default(),
+    };
+    narrows_in(f, m, a, b, &mut walk)
 }
 
-fn narrows_in(
-    f: &Func,
-    m: &Masks,
-    a: Val,
-    b: Val,
-    path: &mut HashSet<Val>,
-    budget: &mut u32,
-) -> bool {
+/// The state of one `exec_narrows` search.
+struct Walk {
+    /// The values on the way to the current one: reaching one again adds no lane.
+    path: HashSet<Val>,
+    budget: u32,
+    /// The values already found not to narrow to the target. Only a `true` leans on the
+    /// path (a cycle is assumed to hold), so a `false` holds on any other path too and a
+    /// diamond of masks is walked once, not once per way in.
+    dead: HashSet<Val>,
+}
+
+fn narrows_in(f: &Func, m: &Masks, a: Val, b: Val, w: &mut Walk) -> bool {
     if a == b {
         return true;
     }
     // a loop phi reaching itself on the way adds no lane
-    if path.contains(&a) {
+    if w.path.contains(&a) {
         return true;
     }
-    if *budget == 0 {
+    if w.dead.contains(&a) {
         return false;
     }
-    *budget -= 1;
-    path.insert(a);
-    let ok = narrows_step(f, m, a, b, path, budget);
-    path.remove(&a);
+    if w.budget == 0 {
+        return false;
+    }
+    w.budget -= 1;
+    w.path.insert(a);
+    let ok = narrows_step(f, m, a, b, w);
+    w.path.remove(&a);
+    // a result cut short by the budget is not a proof of failure
+    if !ok && w.budget > 0 {
+        w.dead.insert(a);
+    }
     ok
 }
 
-fn narrows_step(
-    f: &Func,
-    m: &Masks,
-    a: Val,
-    b: Val,
-    path: &mut HashSet<Val>,
-    budget: &mut u32,
-) -> bool {
+fn narrows_step(f: &Func, m: &Masks, a: Val, b: Val, w: &mut Walk) -> bool {
     let mut under = |s: Option<&Src>| match s {
-        Some(Src::Val(x)) => narrows_in(f, m, *x, b, path, budget),
+        Some(Src::Val(x)) => narrows_in(f, m, *x, b, w),
         _ => false,
     };
     if let Some(n) = m.within.get(&a) {
@@ -3059,5 +3068,37 @@ pub(super) fn exec_classes(f: &Func, m: &Masks) -> HashMap<Val, ExecClass> {
         if !changed {
             return out;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shader::ir::{build, EntryRegs};
+
+    /// Masks that each AND the two before them: the paths to the first values double at every
+    /// step. A value that is not among them is refused after one visit of each, not one per path.
+    #[test]
+    fn a_failed_narrowing_visits_each_mask_once() {
+        let mut words = vec![0xbe86_0408u32]; // s_mov_b64 s[6:7], s[8:9]: the target
+        for k in 0..40 {
+            // s_and_b64 s[2:3], s[2:3], s[4:5] then s_and_b64 s[4:5], s[2:3], s[4:5]
+            words.push(if k % 2 == 0 { 0x8702_0402 } else { 0x8704_0402 });
+        }
+        words.push(0xbf81_0000); // s_endpgm
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let regs = EntryRegs::new().with_sgprs(0..12).with_vgprs(0..4);
+        let f = build(&code, 0, false, &regs).unwrap();
+        let insts = &f.blocks[0].insts;
+        let target = insts[0].dsts[0].1;
+        let last = insts[40].dsts[0].1;
+        let mut walk = Walk {
+            path: HashSet::default(),
+            budget: 4096,
+            dead: HashSet::default(),
+        };
+        assert!(!narrows_in(&f, &Masks::default(), last, target, &mut walk));
+        let used = 4096 - walk.budget;
+        assert!(used <= 100, "{used} steps");
     }
 }
