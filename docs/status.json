@@ -1,7 +1,7 @@
 {
   "title": "nativ64 pipeline status",
   "date": "2026-12-17",
-  "revision": "045667a6",
+  "revision": "874ad9bf",
   "stages": [
     {
       "title": "Game code",
@@ -27,7 +27,7 @@
       "bars": [
         {
           "label": "compute",
-          "done": 2576,
+          "done": 2598,
           "total": 2734
         },
         {
@@ -48,10 +48,10 @@
       ],
       "total": {
         "label": "all programs",
-        "done": 18793,
+        "done": 18815,
         "total": 19101
       },
-      "note": "Corpus measured at 045667a6"
+      "note": "Corpus measured at 874ad9bf"
     },
     {
       "title": "GPU backend test suite",
