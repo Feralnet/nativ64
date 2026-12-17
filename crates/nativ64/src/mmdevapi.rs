@@ -1150,7 +1150,7 @@ unsafe extern "win64" fn clock_position(this: *mut Obj, pos: *mut u64, qpc: *mut
     }
     *pos = c.position();
     if !qpc.is_null() {
-        *qpc = crate::api_ms_win_core_profile::monotonic_ns() / 100;
+        *qpc = crate::api_ms_win_core_profile::title_ns() / 100;
     }
     S_OK
 }

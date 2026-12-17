@@ -1157,22 +1157,32 @@ mod tests {
     #[test]
     fn an_allocation_over_a_stale_stack_is_not_a_stack() {
         const SIZE: usize = 1 << 20;
-        // SAFETY: a private anonymous mapping, unmapped below.
-        let m = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                SIZE,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        } as usize;
-        let lo = align_up(m, GRANULARITY);
-        // A thread that ended without unregistering its stack, whose memory is then reused.
-        register_stack(lo, lo + 4 * GRANULARITY);
-        unsafe { libc::munmap(m as *mut c_void, SIZE) };
-        let p = unsafe { VirtualAlloc(lo, GRANULARITY, MEM_RESERVE | MEM_COMMIT, RW) } as usize;
+        // Another test's thread may map the freed range first: try again elsewhere.
+        let (lo, p) = (0..100)
+            .find_map(|_| {
+                // SAFETY: a private anonymous mapping, unmapped below.
+                let m = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        SIZE,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    )
+                } as usize;
+                let lo = align_up(m, GRANULARITY);
+                // A thread that ended without unregistering its stack, whose memory is then
+                // reused.
+                register_stack(lo, lo + 4 * GRANULARITY);
+                unsafe { libc::munmap(m as *mut c_void, SIZE) };
+                let p = unsafe { VirtualAlloc(lo, GRANULARITY, MEM_RESERVE | MEM_COMMIT, RW) };
+                if p.is_null() {
+                    unregister_stack(lo);
+                }
+                (!p.is_null()).then_some((lo, p as usize))
+            })
+            .expect("the freed range was taken every time");
         assert_eq!(p, lo);
         let i = query(lo).unwrap();
         assert_eq!((i.state, i.protect, i.size), (MEM_COMMIT, RW, GRANULARITY));

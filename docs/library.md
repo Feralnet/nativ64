@@ -105,6 +105,17 @@ non-UTF-8) warns once and uses the default. For example, `NATIV64_OUTPUT=1280x72
 720p. The virtual output exposes one progressive 60 Hz SDR mode at that size, independently
 of the host monitor. See [the display query audit](gpu.md#virtual-console-and-output).
 
+`NATIV64_SLOW_FRAME_STEP_MS=<ms>` (default `33`, `0` turns it off, at most `1000`; read once)
+paces the performance counter while frames are very slow, so that a title does not move its
+simulation much further per frame than it was made to. It only acts after a frame longer than
+100 ms: the next one sees at most the step, then a counter 256 times slower than real time, and
+real time again if it lasts more than 10 s. Frames are the frame clock's origin waits
+(`WaitFrameEventX`), so a title without them is not affected. `QueryPerformanceCounter`,
+`_Query_perf_counter` (`std::chrono::steady_clock`), DXGI frame statistics and the audio
+clock's counter position follow; tick counts, `timeGetTime`, the system time, wait timeouts and
+audio playback stay in real time, so the counter falls further behind them for as long as frames
+stay slow. A title thread that waits on the counter can be late by up to 10 s.
+
 `NATIV64_CONSOLE=x|s` selects the console profile the title is told it runs on, read once on
 the first query. The default is `s`; any other value warns once and uses `s`. A larger output
 override does not change it, and the profile does not change the output. Every report follows

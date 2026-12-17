@@ -390,7 +390,7 @@ pub unsafe extern "win64" fn uncaught_exception() -> bool {
 
 #[inline(never)]
 pub unsafe extern "win64" fn query_perf_counter() -> i64 {
-    (crate::api_ms_win_core_profile::monotonic_ns() / 100) as i64
+    (crate::api_ms_win_core_profile::title_ns() / 100) as i64
 }
 
 #[inline(never)]

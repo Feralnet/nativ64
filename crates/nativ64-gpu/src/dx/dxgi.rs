@@ -1149,13 +1149,7 @@ unsafe extern "win64" fn s_output(_t: Pv, out: *mut Pv) -> HRESULT {
 }
 /// The performance counter as `QueryPerformanceCounter` gives it (monotonic, 10 MHz).
 fn qpc_now() -> u64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `ts` is a valid out pointer.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    (ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64) / 100
+    nativ64::api_ms_win_core_profile::title_ns() / 100
 }
 
 /// `GetFrameStatistics(DXGI_FRAME_STATISTICS *)`: every present is taken as shown at the next

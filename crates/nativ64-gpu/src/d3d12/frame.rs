@@ -136,6 +136,7 @@ pub unsafe extern "win64" fn wait_frame_event(
         S_OK
     };
     if kind == ORIGIN && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
+        nativ64::api_ms_win_core_profile::frame_begins();
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         if !token.is_null() {
             *token = frame;
