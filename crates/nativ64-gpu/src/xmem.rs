@@ -1322,6 +1322,16 @@ pub fn pool_usage() -> (u64, u64) {
     (held, if ok { st.st_blocks as u64 * 512 } else { 0 })
 }
 
+/// Bytes of device memory the pool's chunks hold in use (0 when the pool is a memfd, not
+/// device memory): the VRAM the title's pool takes.
+pub fn pool_device_bytes() -> u64 {
+    if !chunked() {
+        return 0;
+    }
+    let p = pool().lock().unwrap_or_else(|e| e.into_inner());
+    (p.in_use * PHYSICAL_PAGE) as u64
+}
+
 /// The GPU backend synced a submission with the queue idle: the imports over the ranges
 /// changed before that sync are gone.
 pub fn note_gpu_sync() {

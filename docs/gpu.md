@@ -1036,6 +1036,15 @@ in the title run (pool peak, frame time).
   those of the last two frames included, stay within twice it).
 - `NATIV64_PROFILE=1` prints, every 60 presented frames, the seconds spent in each phase of a
   submission (texture sync, write watch, hashing, uploads, recording, dump) and their counters.
+- `NATIV64_OVERLAY=1` draws a performance panel in the top left corner of the window: fps and
+  frame time of the presented frames, a graph of the last ~120 frame times, the 1% and 0.1% lows
+  and the longest frame of the last 10 s, what limits (GPU or CPU, `?` when not measured), CPU and
+  GPU ms per frame, the process RAM, VRAM used / budget with its split by use, pipelines built and
+  being built, the resolution drawn -> shown, and the version. It is drawn on the CPU into a small
+  RGBA image (at most 4 times a second, bitmap font in `backend/vk/overlay.rs`) and copied onto
+  the swapchain image at present only, so dumps, captures, replays and hashes never contain it.
+  Unset: no allocation, no pass. `NATIV64_OVERLAY_PNG=<path>` (in a test) writes the panel with
+  sample numbers as a PNG.
 - `NATIV64_MEM_REPORT=<seconds>` prints the memory line (heap blocks, staging, imports, view
   registry, texture entries, pipelines, image views, host memory) at most once in that period,
   from each submission rather than from presents: scene loads present nothing for minutes.

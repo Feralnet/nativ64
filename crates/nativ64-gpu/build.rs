@@ -52,4 +52,15 @@ fn main() {
         "cargo:rustc-env=NATIV64_TRANSLATOR_HASH={:016x}{:016x}",
         h[0], h[1]
     );
+    // The short git revision, when the build runs in a checkout (the overlay shows it).
+    if let Ok(out) = std::process::Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .current_dir(&root)
+        .output()
+    {
+        let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if out.status.success() && !sha.is_empty() {
+            println!("cargo:rustc-env=NATIV64_GIT_REVISION={sha}");
+        }
+    }
 }

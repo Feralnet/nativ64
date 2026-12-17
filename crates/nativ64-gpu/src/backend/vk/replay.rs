@@ -372,6 +372,8 @@ pub struct VkBackend<'g> {
     pub(super) frames: u64,
     /// `NATIV64_GPU_TIMES`: the timestamps of the dispatches.
     pub(super) times: Option<super::gputime::GpuTimes>,
+    /// `NATIV64_OVERLAY=1`: the performance panel drawn on the swapchain at present.
+    pub(super) overlay: Option<super::overlay::Overlay>,
     /// `NATIV64_DUMP_DRAWS`: the snapshots of the frame being recorded.
     pub(super) dd: super::inspect::DrawDump,
     /// `NATIV64_DEBUG_VIEW`: the images shown in place of the title's; None when unset.
@@ -613,6 +615,7 @@ impl<'g> VkBackend<'g> {
             frames: 0,
             line_prev: None,
             times: super::gputime::GpuTimes::from_env(gpu),
+            overlay: super::overlay::enabled().then(super::overlay::Overlay::new),
             dd: Default::default(),
             view: super::debugview::DebugView::from_env(),
             pm: Default::default(),
@@ -1302,6 +1305,26 @@ impl<'g> VkBackend<'g> {
                 None
             }
         }
+    }
+
+    /// The counters of the `NATIV64_OVERLAY` panel, without the frame times (the overlay
+    /// fills those at present): the existing counters only, no second bookkeeping.
+    pub(super) fn overlay_sample(&mut self) -> super::overlay::Sample {
+        let mut s = super::overlay::Sample::skeleton(env!("CARGO_PKG_VERSION"));
+        s.gpu_ms = self.times.as_mut().and_then(|t| t.take_frame_ms());
+        s.ram_mib = std::fs::read_to_string("/proc/self/statm")
+            .ok()
+            .and_then(|t| t.split_whitespace().nth(1)?.parse::<usize>().ok())
+            .map(|pages| ((pages * 4096) >> 20) as u64);
+        let pool = crate::xmem::pool_device_bytes();
+        s.vram_images = self.image_live;
+        s.vram_scratch = self.scratch_bytes();
+        s.vram_pool = pool;
+        s.vram_used = self.image_live + s.vram_scratch + pool;
+        s.vram_budget = (self.alloc_budget != u64::MAX).then_some(self.alloc_budget);
+        s.pipelines = self.draw.pipelines.len();
+        s.building = super::pipeline::queued().0;
+        s
     }
 
     /// The counters of the images alive, from the maps.

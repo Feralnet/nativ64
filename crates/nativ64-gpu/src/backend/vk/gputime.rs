@@ -109,6 +109,9 @@ pub(super) struct GpuTimes {
     totals: Totals,
     /// Frames presented since the last report.
     frames: u64,
+    /// The submission ticks and frames already read by `take_frame_ms`.
+    taken_ticks: u64,
+    taken_frames: u64,
 }
 
 impl GpuTimes {
@@ -137,6 +140,8 @@ impl GpuTimes {
             names: HashMap::default(),
             totals: Totals::default(),
             frames: 0,
+            taken_ticks: 0,
+            taken_frames: 0,
         })
     }
 
@@ -216,6 +221,18 @@ impl GpuTimes {
     /// At each present.
     pub(super) fn presented(&mut self) {
         self.frames += 1;
+    }
+
+    /// The mean GPU milliseconds of the submissions per presented frame since the last call,
+    /// from the counters `report` also uses: None when nothing was timed.
+    pub(super) fn take_frame_ms(&mut self) -> Option<f64> {
+        let ticks = self.totals.submission_ticks;
+        let frames = self.frames;
+        let dt = ticks.saturating_sub(self.taken_ticks);
+        let df = frames.saturating_sub(self.taken_frames);
+        self.taken_ticks = ticks;
+        self.taken_frames = frames;
+        (df > 0).then(|| dt as f64 * self.period / 1e6 / df as f64)
     }
 
     /// Prints the times of the frames presented since the last report, if any was timed.

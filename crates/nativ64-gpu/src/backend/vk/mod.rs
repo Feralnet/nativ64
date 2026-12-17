@@ -29,6 +29,7 @@ mod memory;
 mod mesh;
 #[cfg(test)]
 mod mesh_tests;
+mod overlay;
 mod parallel;
 mod passmap;
 mod pipecache;

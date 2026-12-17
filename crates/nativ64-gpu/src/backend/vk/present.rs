@@ -285,8 +285,12 @@ impl<'g> VkBackend<'g> {
         if planes.is_empty() {
             return;
         }
+        let timed = self.overlay.is_some().then(std::time::Instant::now);
         self.present_counted(planes, window);
         self.capture_present_end(planes);
+        if let (Some(o), Some(t0)) = (self.overlay.as_mut(), timed) {
+            o.note_present(t0.elapsed().as_secs_f64() * 1e3);
+        }
     }
 
     fn present_counted(&mut self, planes: &[(usize, Option<Rect>)], window: Option<Window>) {
@@ -366,14 +370,26 @@ impl<'g> VkBackend<'g> {
             return;
         }
         let Some(win) = window else { return };
+        // The `NATIV64_OVERLAY` panel is drawn on the swapchain image here, at present only.
+        let gpu = self.gpu;
+        let mut overlay = self.overlay.take();
+        let sample = overlay.as_mut().map(|o| {
+            let mut s = self.overlay_sample();
+            o.fill_times(&mut s);
+            o.drawn = (w, h);
+            s
+        });
         let Some(sc) = self.window_swapchain(win, source_format) else {
+            self.overlay = overlay;
             return;
         };
         // The source region: the rectangle clamped to the image, or all of it (the composed
         // image is already the planes' windows).
         let rect = if composed.is_some() { None } else { rect };
         let r = super::composite::source_window(rect, w, h);
+        let mut shown = (0, 0);
         let result = sc.present_with(|d, cb, dst, _, extent| {
+            shown = (extent.width, extent.height);
             let layer = vk::ImageSubresourceLayers {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
                 mip_level: 0,
@@ -404,7 +420,21 @@ impl<'g> VkBackend<'g> {
                     vk::Filter::LINEAR,
                 )
             };
+            if let (Some(o), Some(s)) = (overlay.as_mut(), sample.as_ref()) {
+                let panel = o
+                    .panel(s, extent.height)
+                    .map(|(rgba, pw, ph)| (rgba.clone(), *pw, *ph));
+                if let Some((rgba, pw, ph)) = panel {
+                    if let Some(up) = o.upload(gpu, (pw * ph * 4) as usize) {
+                        super::overlay::record_panel(cb, d, dst, extent, up, &rgba, pw, ph);
+                    }
+                }
+            }
         });
+        if let Some(o) = overlay.as_mut() {
+            o.shown = shown;
+        }
+        self.overlay = overlay;
         if let Err(e) = result {
             log_once(format!("present failed: {e}"));
         }
