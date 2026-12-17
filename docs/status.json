@@ -71,8 +71,8 @@
     },
     {
       "title": "On screen",
-      "status": "Opening scenes in 3D, then the first playable area, played with a gamepad",
-      "note": "Not correct yet (teal light, close faces, sky squares), under 1 frame per second in 3D"
+      "status": "3D scenes render and respond to input; the picture is not correct yet",
+      "note": "Being fixed: colour cast on NVIDIA, missing meshes, block artefacts; under 1 frame per second"
     }
   ]
 }

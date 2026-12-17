@@ -83,18 +83,16 @@ documented behaviour and synthetic inputs, not against one program.
 
 Figures and how to regenerate the card: [`docs/status.md`](docs/status.md).
 
-Early, and **not playable yet**, but the picture is coming together. A title boots, plays its
-opening scenes in 3D and reaches its first playable area, where the camera and the character
-answer to a gamepad. The last steps (2026-12-17, ray tracing off):
+Early, and **not playable yet**, but the picture is coming together: 3D scenes render and
+respond to input. State on 2026-12-17, ray tracing off:
 
-- **Walls and buildings are there.** Whole surfaces were missing because the backend read too
-  little of some descriptor heaps and buffers; streets and buildings now draw.
-- **Characters draw**, clothes and hair included. Close up, the skin of the face is still missing.
-- **What is still wrong**, and being worked on: teal light on NVIDIA cards, squares in the sky,
-  trails behind moving objects, some materials drawn black.
-- **Stability and speed.** An assert of the title still stops some runs during the opening scenes.
-  The 3D scenes run at less than one frame per second on an RTX 2070: a correct picture comes
-  first, speed after.
+- **Geometry is mostly complete.** Whole surfaces were missing because the backend read too
+  little of some descriptor heaps and buffers; that is fixed.
+- **What is still wrong**, and being worked on: a colour cast on NVIDIA cards, some skinned meshes
+  missing at high detail, block artefacts from a tiled pass, temporal trails, some materials
+  drawn black.
+- **Stability and speed.** Some runs still stop on an assert. 3D scenes run at less than one
+  frame per second on an RTX 2070: a correct picture comes first, speed after.
 
 How it is built:
 

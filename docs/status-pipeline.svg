@@ -58,7 +58,7 @@
 <path d="M393.0 876H407.0L400.0 887Z" class="arrow"/>
 <rect x="24" y="894" width="752" height="92" rx="8" class="box"/>
 <text x="40" y="920" class="fg" font-size="15" font-weight="700">On screen</text>
-<text x="40" y="948" class="fg" font-size="13">Opening scenes in 3D, then the first playable area, played with a gamepad</text>
-<text x="40" y="972" class="mute" font-size="12">Not correct yet (teal light, close faces, sky squares), under 1 frame per second in 3D</text>
+<text x="40" y="948" class="fg" font-size="13">3D scenes render and respond to input; the picture is not correct yet</text>
+<text x="40" y="972" class="mute" font-size="12">Being fixed: colour cast on NVIDIA, missing meshes, block artefacts; under 1 frame per second</text>
 <text x="24" y="1012" class="mute" font-size="11">2026-12-17 · revision d27c5184 · figures: docs/status.json</text>
 </svg>
