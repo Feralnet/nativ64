@@ -10025,15 +10025,11 @@ pub(crate) mod stage {
         // the mask was fixed before the region: every invocation counts its own bit
         let t = io::translate_stage_on(&region(&[]), &[], None, 64, Host::default()).unwrap();
         validate(&t.words);
-        // a mask rebuilt inside the region would read the region's EXEC
+        // rebuilt inside the region, each invocation's bit is its own compare under its own
+        // EXEC bit: still the console's mask
         let p = region(&["[w64] v_cmp_eq_u32 vcc, 0, v0"]);
-        match io::translate_stage_on(&p, &[], None, 64, Host::default()) {
-            Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => {
-                assert!(u.op.contains("could not be made subgroup-wide"), "{}", u.op);
-                assert!(u.op.contains("BallotCount"), "{}", u.op);
-            }
-            r => panic!("{:?}", r.map(|t| t.words.len())),
-        }
+        let t = io::translate_stage_on(&p, &[], None, 64, Host::default()).unwrap();
+        validate(&t.words);
     }
 
     #[test]
@@ -10104,6 +10100,58 @@ pub(crate) mod stage {
                 assert!(u.op.contains("could not be made subgroup-wide"), "{}", u.op)
             }
             r => panic!("{:?}", r.map(|t| t.words.len())),
+        }
+    }
+
+    /// A wave32 program on 32 lanes: `region` runs under a lane branch with EXEC = lanes
+    /// 0..20, the entry EXEC in s20 and `100 + lane` in v6, and leaves its result in v9
+    /// (7 elsewhere). A barrier in the region makes the branch subgroup-wide. Returns the
+    /// words stored per lane, or `None` without a device.
+    fn run_wide_region(region: &[&str]) -> Option<Vec<u32>> {
+        let words: usize = region.iter().map(|l| super::encoding(l).len() / 4).sum();
+        let branch = format!("[w64] s_cbranch_execz {words}");
+        let mut lines = CS_BUFFER.to_vec();
+        lines.extend([
+            "v_lshlrev_b32 v1, 2, v0",
+            "v_add_nc_u32 v6, 100, v0",
+            "v_mov_b32 v9, 7",
+            "s_mov_b32 s20, exec_lo",
+            "v_cmpx_gt_u32 20, v0",
+            branch.as_str(),
+        ]);
+        lines.extend(region);
+        lines.extend([
+            "s_mov_b32 exec_lo, s20",
+            "buffer_store_dword v9, v1, s[12:15], 0 offen",
+        ]);
+        let mut c = CsSpec::new(4 << 1, [32, 1, 1]);
+        c.flags = 0xa0020;
+        let t = io::translate_stage(&cs_blob(&lines, &c), &[], None, 32)
+            .unwrap_or_else(|e| panic!("{e}"));
+        validate(&t.words);
+        let g = device()?;
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        g.subgroups.full_size(32).ok()?;
+        Some(g.run_stage_full(&t.words, [1, 1, 1], 32, 32).unwrap())
+    }
+
+    /// ISA: `v_cmpx` sets EXEC to the lanes of EXEC that pass (5..20 here) and
+    /// `s_ff1_i32_b32` gives the lowest set bit (5). Every invocation's compare bit is its
+    /// own, so the branch is subgroup-wide.
+    #[test]
+    fn a_first_lane_of_a_compare_mask_keeps_a_branch_subgroup_wide_on_the_gpu() {
+        let Some(out) = run_wide_region(&[
+            "v_cmpx_lt_u32 4, v0",
+            "s_and_b32 s3, s20, exec_lo",
+            "s_ff1_i32_b32 s1, s3",
+            "s_barrier",
+            "v_mov_b32 v9, s1",
+        ]) else {
+            return;
+        };
+        for (lane, got) in out.iter().enumerate() {
+            let want = if (5..20).contains(&lane) { 5 } else { 7 };
+            assert_eq!(*got, want, "lane {lane}");
         }
     }
 

@@ -3148,3 +3148,12 @@ f404027c	[w64] v_cmp_lt_f32 vcc, 2.0, v2
 0a0d0c02	[w64] v_cndmask_b32 v6, v10, v6, vcc
 f2020e7e	v_mov_b32 v7, 1.0
 02151406	v_add_f32 v10, v2, v10
+ff000c4a64000000	v_add_nc_u32 v6, 100, v0
+8702127e	v_mov_b32 v9, 7
+7e0394be	s_mov_b32 s20, exec_lo
+9400a87d	v_cmpx_gt_u32 20, v0
+8400a27d	v_cmpx_lt_u32 4, v0
+147e0387	s_and_b32 s3, s20, exec_lo
+031381be	s_ff1_i32_b32 s1, s3
+001070e001090380	buffer_store_dword v9, v1, s[12:15], 0 offen
+0102127e	v_mov_b32 v9, s1

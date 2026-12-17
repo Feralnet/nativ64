@@ -1242,7 +1242,13 @@ fn own_bit(f: &Func, s: &Structured, region: &[BlockId], v: Val, seen: &mut Vec<
             }
             let i = &f.blocks[block].insts[index];
             if is_vector(&i.instr) {
-                return false;
+                // A compare writes the invocation's own bit (0 where EXEC leaves it out, the
+                // guard of a vector instruction), so its mask is made of the lanes' own bits
+                // once every invocation runs it: no lane-wise branch is left in the region.
+                return i.instr.name().starts_with("v_cmp")
+                    && !region
+                        .iter()
+                        .any(|&b| matches!(s.branches.get(b), Some(Some(BranchKind::Lane(_)))));
             }
             let all = i
                 .srcs
