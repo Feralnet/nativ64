@@ -12636,14 +12636,16 @@ pub(crate) mod stage {
         assert_eq!(count_op(&t.words, 54), 3);
         assert_eq!(count_op(&t.words, 57), 4);
         // past the branch limit the decoders keep their branches: the root block's address, which
-        // a load without one reads instead of an invalid address, is defined in main alone
+        // a load without one reads instead of an invalid address, is defined in main alone.
+        // Their loads do not count towards the limit, and main has none: the same words
         let host = crate::shader::spirv::Host {
             branched_loads: 0,
             branchless_below_words: usize::MAX,
             ..crate::shader::spirv::Host::default()
         };
-        let t = io::translate_stage_on(&p, &[], None, 64, host).unwrap();
-        validate(&t.words);
+        let past = io::translate_stage_on(&p, &[], None, 64, host).unwrap();
+        validate(&past.words);
+        assert_eq!(past.words, t.words);
     }
 
     #[test]

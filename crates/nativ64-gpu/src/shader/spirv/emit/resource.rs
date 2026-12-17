@@ -1496,6 +1496,8 @@ pub(in crate::shader::spirv) struct Res {
     analysis: Analysis,
     /// The root block pointer, computed in the entry block.
     pub(super) root: Option<u32>,
+    /// `root` as an integer, for `branchless_load`: only in a translation that may emit one.
+    pub(super) root_addr: Option<u32>,
     /// The push constant variable of the root block's address, and the root block type.
     pub(super) root_var: Option<(u32, u32)>,
     /// Sampled-image arrays by image dimension: `(variable, image type)`.
@@ -1568,6 +1570,7 @@ impl Res {
         Self {
             analysis,
             root: None,
+            root_addr: None,
             root_var: None,
             textures: BTreeMap::new(),
             int_textures: BTreeMap::new(),
@@ -1858,8 +1861,7 @@ impl<'a> Tr<'a> {
     /// always mapped, and the value is dropped.
     fn branchless_load(&mut self, addr: u32, valid: u32) -> u32 {
         let (tu, t64) = (self.g.t_u32(), self.t64());
-        let root = self.root();
-        let mapped = self.g.op(Op::ConvertPtrToU, t64, &[root]);
+        let mapped = self.res().root_addr.expect("the root block's address");
         let addr = self.g.op(Op::Select, t64, &[valid, addr, mapped]);
         let v = self.bda_u32(addr);
         let zero = self.g.k(0);
@@ -2351,8 +2353,10 @@ impl<'a> Tr<'a> {
         let body = std::mem::take(&mut self.g.body);
         let locals = std::mem::take(&mut self.g.locals);
         let terminated = self.g.terminated;
-        // `branchless_load` needs the root pointer, which the entry block alone defines
+        // `branchless_load` needs the root block's address, which the entry block alone defines:
+        // the loads of this body keep their branches, and do not count towards the limit
         let branched = std::mem::replace(&mut self.g.branched_loads, usize::MAX);
+        let loads = self.g.guarded_loads;
         let tmp = self.res().tmp.take();
         let tmp_hi = self.res().tmp_hi.take();
         let label = self.g.m.id();
@@ -2367,6 +2371,7 @@ impl<'a> Tr<'a> {
         let flocals = std::mem::replace(&mut self.g.locals, locals);
         self.g.terminated = terminated;
         self.g.branched_loads = branched;
+        self.g.guarded_loads = loads;
         self.g.fwd.clear();
         self.res().tmp = tmp;
         self.res().tmp_hi = tmp_hi;

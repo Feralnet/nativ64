@@ -141,7 +141,7 @@ pub struct Gen {
     dot4: bool,
     /// Raw function words at which to check the retained prefix again.
     size_check_at: usize,
-    /// Guarded loads emitted so far.
+    /// Guarded loads emitted so far in the entry function (not those of `shared_function`).
     guarded_loads: usize,
     /// Guarded loads that take a branch; the following ones have none (`usize::MAX`: all do).
     branched_loads: usize,
@@ -1016,7 +1016,7 @@ fn build<'a>(
 }
 
 /// One translation with a branch for the first `branched_loads` guarded loads; `loads` receives
-/// the number of guarded loads.
+/// the number of guarded loads in the entry function.
 fn build_once<'a>(
     f: &'a Func,
     s: &'a Structured,

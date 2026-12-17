@@ -655,6 +655,11 @@ impl<'a> Tr<'a> {
         // every use
         let root = self.root_pointer();
         self.st().res.root = Some(root);
+        if self.g.branched_loads != usize::MAX {
+            let t64 = self.t64();
+            let addr = self.g.op(Op::ConvertPtrToU, t64, &[root]);
+            self.st().res.root_addr = Some(addr);
+        }
         let args = self.f.args.clone();
         for (reg, val) in args {
             let v = match reg {
