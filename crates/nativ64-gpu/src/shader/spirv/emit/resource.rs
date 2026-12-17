@@ -1772,7 +1772,7 @@ impl<'a> Tr<'a> {
     }
 
     /// The registry index a table slot names. A slot past what is imported from the table base
-    /// was never written (the import holds every page the title touched there): it reads as
+    /// is past the committed memory of its heap (`rootblock::fill` asks for all of it): it reads as
     /// zeros, and its device address may not be mapped. Our slots hold `"nVEW"` and the
     /// registry index; any other slot (never written, a null descriptor, bytes the title wrote
     /// itself) names the null view, index 0: its index would be any number, and the view

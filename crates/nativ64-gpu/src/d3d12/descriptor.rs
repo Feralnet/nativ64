@@ -260,7 +260,7 @@ fn root(kind: u32, start: u64, size: u64, owned: bool) -> Root {
     }
 }
 
-fn step(kind: u32) -> u64 {
+pub(crate) fn step(kind: u32) -> u64 {
     // SAFETY: reads no object.
     unsafe { get_descriptor_increment_size(std::ptr::null_mut(), kind) as u64 }
 }

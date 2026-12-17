@@ -23,7 +23,7 @@
 //! never set fails the draw (`FillError::Memory`: a shader would read at address 0).
 
 use crate::d3d12::command::Command;
-use crate::d3d12::descriptor::DescriptorHeapData;
+use crate::d3d12::descriptor::{step as heap_step, DescriptorHeapData};
 use crate::shader::native::RootLayout;
 use crate::shader::resource::{PointerForm, RootPointer};
 use crate::xobj::XObject;
@@ -65,6 +65,8 @@ pub struct RootArgs {
     /// Start addresses of the bound resource and sampler heaps.
     resource_heap: u64,
     sampler_heap: u64,
+    /// `(start, end)` of the bound heaps.
+    heaps: Vec<(u64, u64)>,
 }
 
 impl RootArgs {
@@ -76,17 +78,28 @@ impl RootArgs {
         }
     }
 
+    /// The bytes from a descriptor handle to the end of the bound heap that holds it, 1 when
+    /// none does.
+    fn heap_room(&self, from: u64) -> u64 {
+        self.heaps
+            .iter()
+            .find(|&&(a, b)| a <= from && from < b)
+            .map_or(1, |&(_, b)| b - from)
+    }
+
     /// Folds a state command in; false when `c` is none of ours.
     pub fn apply(&mut self, c: &Command) -> bool {
         match c {
             Command::RootSignature { compute, .. } if *compute == self.compute => {
                 // a new root signature drops the arguments (the heaps stay bound)
                 let (r, s) = (self.resource_heap, self.sampler_heap);
+                let heaps = std::mem::take(&mut self.heaps);
                 *self = RootArgs {
                     compute: self.compute,
                     ..Default::default()
                 };
                 (self.resource_heap, self.sampler_heap) = (r, s);
+                self.heaps = heaps;
             }
             Command::RootTable {
                 compute,
@@ -118,14 +131,17 @@ impl RootArgs {
             }
             Command::Heaps(heaps) => {
                 (self.resource_heap, self.sampler_heap) = (0, 0);
+                self.heaps.clear();
                 for &h in heaps {
                     // SAFETY: a heap object the list recorded; its data outlives the list.
                     let d = unsafe { XObject::<DescriptorHeapData>::data(h as *mut c_void) };
                     match d.desc.kind {
                         0 => self.resource_heap = d.start,
                         1 => self.sampler_heap = d.start,
-                        _ => {}
+                        _ => continue,
                     }
+                    let size = heap_step(d.desc.kind) * u64::from(d.desc.count);
+                    self.heaps.push((d.start, d.start + size));
                 }
             }
             Command::RootSignature { .. }
@@ -258,7 +274,10 @@ pub fn fill(
                 if from == 0 {
                     return Err(FillError::Memory(format!("{what} is not set")));
                 }
-                let (a, reach) = tr(from, 1, what)?;
+                // The whole rest of the heap: the title writes slots at any time, so an import
+                // made earlier for the pages it had written by then may end before them, and
+                // the shader would read them as no view.
+                let (a, reach) = tr(from, args.heap_room(from), what)?;
                 user(&mut b, n, a as u32);
                 b[TABLE_BASE + 8 * n..TABLE_BASE + 8 * n + 8].copy_from_slice(&a.to_le_bytes());
                 let reach = u32::try_from(reach).unwrap_or(u32::MAX);
@@ -447,6 +466,71 @@ mod tests {
         assert!(e.contains("not set"), "{e}");
         let b = fill(&rows[..2], &args, 0, &mut tr).unwrap();
         assert_eq!(u32_at(&b, 4 * 8), 0);
+    }
+
+    /// The slots the title writes after the heap was first reached by a draw are read too: the
+    /// import made then holds the pages written by then only.
+    #[test]
+    fn heap_slots_written_after_the_first_draw_are_reached() {
+        use super::super::gpumem::GpuMemory;
+        use crate::d3d12::descriptor::{create_descriptor_heap, DESCRIPTOR_HEAP_IIDS};
+        use nativ64::api_ms_win_core_memory as table;
+        let _changes = super::super::tests::gpu_changes_lock();
+        let Some(g) = super::super::tests::gpu_or_skip() else {
+            return;
+        };
+        const COUNT: u32 = 0x8000;
+        const SIZE: usize = COUNT as usize * 32;
+        // a heap placed in title memory, as the titles make theirs: no page is written yet
+        let at = table::alloc(0, SIZE, table::MEM_RESERVE | table::MEM_COMMIT, 0x04, None).unwrap();
+        // kind 0 (views), then the placement: address and size
+        let place = [at as u32, (at >> 32) as u32, SIZE as u32, 0];
+        let desc = [0u32, COUNT, 0, 0, place[0], place[1], place[2], place[3]];
+        let mut heap = std::ptr::null_mut();
+        // SAFETY: a description with room after it, and a valid out pointer.
+        let hr = unsafe {
+            create_descriptor_heap(
+                std::ptr::null_mut(),
+                desc.as_ptr().cast(),
+                &DESCRIPTOR_HEAP_IIDS[0],
+                &mut heap,
+            )
+        };
+        assert_eq!(hr, 0);
+        // SAFETY: the heap object just made.
+        let start = unsafe { XObject::<DescriptorHeapData>::data(heap) }.start;
+        assert_eq!(start, at as u64);
+        let mut args = RootArgs::default();
+        args.apply(&Command::Heaps(vec![heap as usize]));
+        let table_at = at as u64 + 0x40;
+        args.apply(&Command::RootTable {
+            compute: false,
+            slot: 1,
+            handle: table_at,
+        });
+        let rows = [row(5, 0, 1, 7, 0), row(3, 0, 1, 4, 1)];
+        let mut m = GpuMemory::new(&g);
+        let mut draw = || {
+            let b = fill(&rows, &args, 0, &mut |a, span| {
+                let t = m.translate_span(a, span)?;
+                Some((t.address, m.reach(a)))
+            })
+            .unwrap();
+            [7, 4].map(|n| u32_at(&b, TABLE_REACH + 4 * n) as usize)
+        };
+        // SAFETY: inside the allocation.
+        let write = |o: usize| unsafe { ((at + o) as *mut u32).write_volatile(1) };
+        write(0);
+        draw();
+        // a slot far past the written ones, with untouched pages in between
+        write(SIZE - 32);
+        let [heap_reach, table_reach] = draw();
+        assert!(heap_reach >= SIZE, "{heap_reach:#x} of {SIZE:#x}");
+        assert!(table_reach >= SIZE - 0x40, "{table_reach:#x}");
+        drop(m);
+        // SAFETY: the object made above, last reference.
+        unsafe { XObject::<DescriptorHeapData>::release(heap) };
+        table::release(at).unwrap();
     }
 
     #[test]
