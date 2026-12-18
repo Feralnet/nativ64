@@ -1096,25 +1096,26 @@ pub fn write_physical(numbers: &[usize], offset: usize, data: &[u8]) -> bool {
             Some(0x04 | 0x08 | 0x40 | 0x80)
         )
     };
-    let targets = {
-        let p = pool().lock().unwrap_or_else(|e| e.into_inner());
-        let mut t = Vec::with_capacity(numbers.len());
-        for &number in numbers {
-            let Some(slot) = live_slot(&p, number) else {
-                return false;
-            };
-            let view = p
-                .mapped
-                .get(&slot)
-                .and_then(|v| v.iter().copied().find(|&a| writable(a)));
-            match (view, slot_file(&p, slot)) {
-                (Some(a), _) => t.push(To::View(a)),
-                (None, Some((fd, at))) => t.push(To::File(fd, at)),
-                (None, None) => return false,
-            }
+    // The pool lock stays held across the copies: a map, unmap or free of a view waits for it,
+    // so the address picked for a page cannot be unmapped or mapped over mid-copy. The write
+    // watch cannot deadlock against it: its faults are handled by the kernel (userfaultfd
+    // WP_ASYNC, never a userspace handler), and its scans take this same lock after their own.
+    let p = pool().lock().unwrap_or_else(|e| e.into_inner());
+    let mut targets = Vec::with_capacity(numbers.len());
+    for &number in numbers {
+        let Some(slot) = live_slot(&p, number) else {
+            return false;
+        };
+        let view = p
+            .mapped
+            .get(&slot)
+            .and_then(|v| v.iter().copied().find(|&a| writable(a)));
+        match (view, slot_file(&p, slot)) {
+            (Some(a), _) => targets.push(To::View(a)),
+            (None, Some((fd, at))) => targets.push(To::File(fd, at)),
+            (None, None) => return false,
         }
-        t
-    };
+    }
     for (i, to) in targets.iter().enumerate() {
         let (lo, hi) = (
             offset.max(i * PHYSICAL_PAGE),
@@ -2338,6 +2339,97 @@ mod tests {
             };
             assert!(execute(&r).is_err());
             XMemFreePhysicalPages(3, pages.as_ptr());
+        }
+    }
+
+    #[test]
+    fn a_write_racing_a_remap_of_its_view_lands_in_its_own_page() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let _serial = serial();
+        unsafe {
+            const VIEWED: usize = 256;
+            let base = XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                VIEWED * PHYSICAL_PAGE,
+                MEM_RESERVE,
+                3,
+                RW,
+            );
+            assert!(!base.is_null());
+            let b = base as usize;
+            let mut n = VIEWED + 1;
+            let mut pages = vec![0usize; VIEWED + 1];
+            assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+            // the viewed pages at the reservation, the last one remapped over the first page's
+            // address while the write runs
+            assert_eq!(XMemMapPhysicalPages(base, VIEWED, pages.as_ptr()), base);
+            let data = vec![0xA5u8; VIEWED * PHYSICAL_PAGE];
+            static STOP: AtomicBool = AtomicBool::new(false);
+            // the racer remaps the last page's address: the window is the whole copy
+            let other = pages[VIEWED];
+            let last = pages[VIEWED - 1];
+            let at = b + (VIEWED - 1) * PHYSICAL_PAGE;
+            let mut racer = std::thread::spawn(move || {
+                let mut p = [other];
+                let mut q = [last];
+                while !STOP.load(SeqCst) {
+                    let _ = XMemMapPhysicalPages(at as *mut c_void, 1, p.as_ptr());
+                    let _ = XMemMapPhysicalPages(at as *mut c_void, 1, q.as_mut_ptr());
+                }
+            });
+            // many rounds: before the write held the pool lock across the copy, a remap landing
+            // mid-copy sent part of the bytes into the other page's slot
+            for _ in 0..50 {
+                assert!(write_physical(&pages[..VIEWED], 0, &data));
+                STOP.store(true, SeqCst);
+                racer.join().unwrap();
+                // read the last page's slot back through its own address
+                let one = [pages[VIEWED - 1]];
+                assert_eq!(
+                    XMemMapPhysicalPages(
+                        (b + (VIEWED - 1) * PHYSICAL_PAGE) as *mut c_void,
+                        1,
+                        one.as_ptr()
+                    ),
+                    (b + (VIEWED - 1) * PHYSICAL_PAGE) as *mut c_void
+                );
+                let seen = std::slice::from_raw_parts(
+                    (b + (VIEWED - 1) * PHYSICAL_PAGE) as *const u8,
+                    PHYSICAL_PAGE,
+                );
+                assert!(
+                    seen.iter().all(|&x| x == 0xA5),
+                    "part of the write landed in the page remapped over the view"
+                );
+                // and the page remapped over it kept its own (zero) contents
+                let probe =
+                    XMemVirtualAlloc(std::ptr::null_mut(), PHYSICAL_PAGE, MEM_RESERVE, 3, RW);
+                assert!(!probe.is_null());
+                assert_eq!(
+                    XMemMapPhysicalPages(probe, 1, pages.as_ptr().add(VIEWED)),
+                    probe
+                );
+                let other_seen = std::slice::from_raw_parts(probe as *const u8, PHYSICAL_PAGE);
+                assert!(
+                    other_seen.iter().all(|&x| x == 0),
+                    "the write landed in the page remapped over the view"
+                );
+                let _ =
+                    nativ64::api_ms_win_core_memory::free(probe as usize, PHYSICAL_PAGE, 0x4000);
+                let racer2 = std::thread::spawn(move || {
+                    let mut p = [other];
+                    let mut q = [last];
+                    while !STOP.load(SeqCst) {
+                        let _ = XMemMapPhysicalPages(at as *mut c_void, 1, p.as_ptr());
+                        let _ = XMemMapPhysicalPages(at as *mut c_void, 1, q.as_mut_ptr());
+                    }
+                });
+                STOP.store(false, SeqCst);
+                racer = racer2;
+            }
+            STOP.store(true, SeqCst);
+            racer.join().unwrap();
+            XMemFreePhysicalPages(VIEWED + 1, pages.as_ptr());
         }
     }
 
