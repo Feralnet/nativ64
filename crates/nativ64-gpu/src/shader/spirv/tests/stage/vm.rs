@@ -8,6 +8,7 @@ enum Ptr {
     Cell(u32),
     Push,
     Root(u32, u32),
+    Arr(u32, u32),
     Mem(u64),
     Out(u32),
     Input,
@@ -19,11 +20,13 @@ pub(super) struct Vm {
     /// `(member, index)` of the root block.
     pub(super) root: HashMap<(u32, u32), u64>,
     pub(super) out_base: Option<u64>,
+    /// Atomic loads and compare-exchanges executed (how the CAS path was taken).
+    pub(super) atomics: usize,
 }
 
 impl Vm {
     /// Runs the entry point; its four exported or output-buffer dwords.
-    pub(super) fn run(&self, words: &[u32]) -> [u32; 4] {
+    pub(super) fn run(&mut self, words: &[u32]) -> [u32; 4] {
         let ins = insts(words);
         let mut width: HashMap<u32, u32> = HashMap::new();
         let mut vector_type: HashMap<u32, usize> = HashMap::new();
@@ -32,6 +35,7 @@ impl Vm {
         let mut ptr: HashMap<u32, Ptr> = HashMap::new();
         let mut storage: HashMap<u32, u32> = HashMap::new();
         let mut cells: HashMap<u32, u64> = HashMap::new();
+        let mut const_array: HashMap<u32, Vec<u32>> = HashMap::new();
         let mut body: Vec<&(u32, Vec<u32>)> = Vec::new();
         let mut in_fn = false;
         for i in &ins {
@@ -66,11 +70,24 @@ impl Vm {
                 }
                 54 => in_fn = true,
                 56 => in_fn = false,
+                44 => {
+                    let comps = o[2..].iter().map(|c| val[c] as u32).collect();
+                    const_array.insert(o[1], comps);
+                }
                 59 => {
                     storage.insert(o[1], o[2]);
                     match o[2] {
                         6 | 7 => {
-                            cells.insert(o[1], o.get(3).map_or(0, |c| val[c]));
+                            if let Some(init) = o.get(3) {
+                                if let Some(arr) = const_array.get(init).cloned() {
+                                    const_array.insert(o[1], arr);
+                                    cells.insert(o[1], 0);
+                                } else {
+                                    cells.insert(o[1], val.get(init).copied().unwrap_or(0));
+                                }
+                            } else {
+                                cells.insert(o[1], 0);
+                            }
                             ptr.insert(o[1], Ptr::Cell(o[1]));
                         }
                         9 => {
@@ -140,6 +157,7 @@ impl Vm {
                         Ptr::Push => Ptr::Push,
                         Ptr::Out(_) => Ptr::Out(idx[0]),
                         Ptr::Mem(_) | Ptr::Root(..) => Ptr::Root(idx[0], *idx.get(1).unwrap_or(&0)),
+                        Ptr::Cell(c) => Ptr::Arr(c, idx[0]),
                         p => panic!("access chain on {p:?}"),
                     };
                     ptr.insert(o[1], p);
@@ -177,6 +195,12 @@ impl Vm {
                             .root
                             .get(&(m, k))
                             .unwrap_or_else(|| panic!("root member {m}[{k}] not set")),
+                        Ptr::Arr(c, k) => u64::from(
+                            *const_array
+                                .get(&c)
+                                .and_then(|a| a.get(k as usize))
+                                .unwrap_or_else(|| panic!("constant array {c}[{k}]")),
+                        ),
                         Ptr::Mem(a) => u64::from(
                             *self
                                 .mem
@@ -190,6 +214,10 @@ impl Vm {
                 80 => {
                     vector.insert(o[1], o[2..].iter().map(|id| val[id]).collect());
                 }
+                77 => {
+                    let v = &vector[&o[2]][val[&o[3]] as usize];
+                    val.insert(o[1], *v);
+                }
                 81 => {
                     val.insert(o[1], vector[&o[2]][o[3] as usize]);
                 }
@@ -199,17 +227,42 @@ impl Vm {
                     }
                     Ptr::Out(k) => out[k as usize] = val[&o[1]] as u32,
                     Ptr::Mem(a) => {
-                        let base = self.out_base.expect("an output buffer");
                         let data = vector
                             .get(&o[1])
                             .cloned()
                             .unwrap_or_else(|| vec![val[&o[1]]]);
-                        assert!(
-                            a >= base && a + 4 * data.len() as u64 <= base + 16 && a % 4 == 0,
-                            "store at {a:#x}"
-                        );
+                        let len = data.len();
+                        // With an output window (the pre-existing stage tests), every store
+                        // must fall inside its 16-byte dwords, as it always has.
+                        if let Some(base) = self.out_base {
+                            assert!(
+                                a >= base && a + 4 * len as u64 <= base + 16 && a % 4 == 0,
+                                "store at {a:#x}"
+                            );
+                        }
                         for (j, value) in data.into_iter().enumerate() {
-                            out[((a - base) / 4) as usize + j] = value as u32;
+                            let at = a + 4 * j as u64;
+                            assert!(at.is_multiple_of(4), "unanaligned store at {at:#x}");
+                            // Without an output window (the typed-store tests run on a
+                            // prefilled synthetic buffer), a store may only land on a dword
+                            // that was initialized: an accidental out-of-bounds store still
+                            // panics instead of silently extending memory.
+                            if self.out_base.is_none() {
+                                assert!(
+                                    self.mem.contains_key(&at),
+                                    "store outside the initialized buffer at {at:#x}"
+                                );
+                            }
+                            self.mem.insert(at, value as u32);
+                        }
+                        if let Some(base) = self.out_base {
+                            if a >= base && a + 4 * len as u64 <= base + 16 {
+                                for (j, value) in
+                                    (0..len).map(|j| (j, self.mem[&(a + 4 * j as u64)]))
+                                {
+                                    out[((a - base) / 4) as usize + j] = value;
+                                }
+                            }
                         }
                     }
                     p => panic!("store to {p:?}"),
@@ -255,8 +308,126 @@ impl Vm {
                     let v = !val[&o[2]] & w(o[0]);
                     val.insert(o[1], v);
                 }
+                12 => {
+                    // GLSL.std.450 (the only extended instruction set used here)
+                    let opnum = o[3];
+                    let arg = |k: usize, val: &HashMap<u32, u64>| val[&o[k]];
+                    let f = |v: u64| f32::from_bits(v as u32);
+                    let bits = |x: f32| u64::from(x.to_bits());
+                    let v = match opnum {
+                        2 => bits(f(arg(4, &val)).round_ties_even()),
+                        38 => u64::from((arg(4, &val) as u32).min(arg(5, &val) as u32)),
+                        43 => {
+                            let (x, lo, hi) = (f(arg(4, &val)), f(arg(5, &val)), f(arg(6, &val)));
+                            bits(x.max(lo).min(hi))
+                        }
+                        45 => {
+                            let (x, lo, hi) = (
+                                arg(4, &val) as u32 as i32,
+                                arg(5, &val) as u32 as i32,
+                                arg(6, &val) as u32 as i32,
+                            );
+                            u64::from(x.max(lo).min(hi) as u32)
+                        }
+                        58 => {
+                            // PackHalf2x16: the vector operand holds two f32 bit patterns.
+                            let pair = &vector[&o[4]];
+                            let lo = f16_bits(f(pair[0]));
+                            let hi = f16_bits(f(pair[1]));
+                            u64::from(lo) | (u64::from(hi) << 16)
+                        }
+                        n => panic!("the interpreter has no GLSL.std.450 op {n}"),
+                    };
+                    val.insert(o[1], v & w(o[0]));
+                }
+                133 => {
+                    let r = f32::from_bits(val[&o[2]] as u32) * f32::from_bits(val[&o[3]] as u32);
+                    val.insert(o[1], u64::from(r.to_bits()));
+                }
+                156 => {
+                    let r = f32::from_bits(val[&o[2]] as u32).is_nan();
+                    val.insert(o[1], u64::from(r));
+                }
+                109 => {
+                    let r = f32::from_bits(val[&o[2]] as u32) as u32;
+                    val.insert(o[1], u64::from(r));
+                }
+                110 => {
+                    let r = f32::from_bits(val[&o[2]] as u32) as i32 as u32;
+                    val.insert(o[1], u64::from(r));
+                }
+                227 => {
+                    // OpAtomicLoad: result type, result id, pointer, scope, semantics
+                    let a = match ptr[&o[2]] {
+                        Ptr::Mem(a) => a,
+                        p => panic!("atomic load of {p:?}"),
+                    };
+                    let v = *self
+                        .mem
+                        .get(&a)
+                        .unwrap_or_else(|| panic!("atomic read of unmapped memory {a:#x}"));
+                    self.atomics += 1;
+                    val.insert(o[1], u64::from(v));
+                }
+                230 => {
+                    // OpAtomicCompareExchange: result type, result id, pointer, scope,
+                    // equal semantics, unequal semantics, value, comparator
+                    let a = match ptr[&o[2]] {
+                        Ptr::Mem(a) => a,
+                        p => panic!("atomic compare-exchange of {p:?}"),
+                    };
+                    let old = *self
+                        .mem
+                        .get(&a)
+                        .unwrap_or_else(|| panic!("atomic read of unmapped memory {a:#x}"));
+                    self.atomics += 1;
+                    if old == val[&o[7]] as u32 {
+                        self.mem.insert(a, val[&o[6]] as u32);
+                    }
+                    val.insert(o[1], u64::from(old));
+                }
                 op => panic!("the interpreter has no OpCode {op}"),
             }
         }
     }
+}
+
+/// IEEE 754 binary32 to binary16 (round to nearest even), for `GLSL.std.450 PackHalf2x16`.
+fn f16_bits(x: f32) -> u16 {
+    let b = x.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xff) as i32;
+    let mant = b & 0x7f_ffff;
+    if exp == 0xff {
+        return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let mant = mant | 0x80_0000;
+        let shift = (14 - e) as u32;
+        let half = mant >> shift;
+        let rem = mant & ((1u32 << shift) - 1);
+        let mid = 1u32 << (shift - 1);
+        let up = rem > mid || (rem == mid && half & 1 == 1);
+        return sign | (half as u16 + up as u16);
+    }
+    let half = (mant >> 13) as u16;
+    let rem = mant & 0x1fff;
+    let up = rem > 0x1000 || (rem == 0x1000 && half & 1 == 1);
+    let mut out = half + up as u16;
+    let mut e = e;
+    if out == 0x400 {
+        out = 0;
+        e += 1;
+    }
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    sign | ((e as u16) << 10) | out
 }

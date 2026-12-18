@@ -1061,6 +1061,7 @@ fn paired_refusal(args: &[String]) -> Option<&'static str> {
 fn host(paired: bool) -> shader::spirv::Host {
     shader::spirv::Host {
         paired_waves: paired,
+        typed_store_cas: shader::spirv::emit::typed_store_cas_env(),
         ..Default::default()
     }
 }

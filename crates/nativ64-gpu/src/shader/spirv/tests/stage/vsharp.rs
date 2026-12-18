@@ -254,7 +254,7 @@ fn the_numeric_v_sharp_words_are_the_console_words_of_the_record() {
         ]
     };
     for (index, r) in &records {
-        let vm = machine(0, &[(0, *index)], &records);
+        let mut vm = machine(0, &[(0, *index)], &records);
         let want = expect(r);
         for (word, w) in words.iter().enumerate() {
             assert_eq!(
@@ -344,7 +344,7 @@ fn the_numeric_t_sharp_words_one_to_four_are_the_words_of_the_record() {
         (5, texture(0, [9, 9, 9, 9])),
     ];
     for (index, r) in &records {
-        let vm = machine(0, &[(0, *index)], &records);
+        let mut vm = machine(0, &[(0, *index)], &records);
         let is_texture = r.kind == 2 || r.kind == 3;
         let rec = [r.lo, r.hi, r.size, r.stride];
         for (k, w) in words.iter().enumerate() {
@@ -387,7 +387,7 @@ fn numeric_descriptor_byte_conversions_only_observe_the_selected_byte() {
                     selectors: 0,
                 };
                 for s8 in [0, 1] {
-                    let vm = machine(s8, &[(0, 1)], &[(1, record.clone())]);
+                    let mut vm = machine(s8, &[(0, 1)], &[(1, record.clone())]);
                     let packed: u32 = if s8 == 0 { 0xff } else { value };
                     let want = f32::from(packed.to_le_bytes()[byte]).to_bits();
                     assert_eq!(vm.run(&w)[0], want, "byte {byte}, kind {kind}, s8 {s8}");

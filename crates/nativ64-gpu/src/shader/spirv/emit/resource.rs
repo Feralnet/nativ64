@@ -1756,6 +1756,18 @@ const SET_STATIC: u32 = 1;
 const FEEDBACK_SLOT: u64 = 24;
 const FEEDBACK_HEADER: u64 = 16;
 
+/// The encoded bits of one component of a format store and where they go: `raw` is
+/// shifted into its place in the dword, `keep` holds the dword's other bits, `bits` is
+/// the component width, `valid` the component's present/in-bounds/lane guard and
+/// `aligned` the dword's device address.
+struct EncodedStore {
+    raw: u32,
+    keep: u32,
+    bits: u32,
+    valid: u32,
+    aligned: u32,
+}
+
 impl<'a> Tr<'a> {
     fn res(&mut self) -> &mut Res {
         &mut self.st().res
@@ -2851,10 +2863,8 @@ impl<'a> Tr<'a> {
         }
     }
 
-    /// Encode one component using the same descriptor formats as typed_load. Subword
-    /// updates use CAS so adjacent lanes can write distinct bytes/halves of one dword.
-    /// `address` is the byte offset in the buffer and its device address.
-    fn typed_store(
+    /// Encode one component using the same descriptor formats as typed_load.
+    fn typed_encode(
         &mut self,
         buf: &Buf,
         address: (u32, u32),
@@ -2862,7 +2872,7 @@ impl<'a> Tr<'a> {
         j: u32,
         source: (u32, bool),
         active: Option<u32>,
-    ) -> R<()> {
+    ) -> EncodedStore {
         let (value, d16) = source;
         let (off, at) = address;
         let (tu, tb, tf, t64) = (self.g.t_u32(), self.g.t_bool(), self.g.t_f32(), self.t64());
@@ -2945,15 +2955,141 @@ impl<'a> Tr<'a> {
         let raw = self.g.op(Op::ShiftLeftLogical, tu, &[raw, shift]);
         let mask = self.g.op(Op::ShiftLeftLogical, tu, &[ones, shift]);
         let keep = self.g.op(Op::Not, tu, &[mask]);
-        self.guarded(Some(valid), |t| {
-            let full = t.g.op(Op::IEqual, tb, &[bits, thirty_two]);
+        EncodedStore {
+            raw,
+            keep,
+            bits,
+            valid,
+            aligned,
+        }
+    }
+
+    /// Store one encoded component: a plain dword when the value fills the dword, else a
+    /// CAS through `bda_store_bits` so adjacent lanes can write distinct parts of one dword.
+    fn typed_store_encoded(&mut self, e: &EncodedStore) -> R<()> {
+        let (tb, thirty_two) = (self.g.t_bool(), self.g.k(32));
+        self.guarded(Some(e.valid), |t| {
+            let full = t.g.op(Op::IEqual, tb, &[e.bits, thirty_two]);
             t.guarded(Some(full), |t| {
-                t.bda_store_u32(aligned, raw);
+                t.bda_store_u32(e.aligned, e.raw);
                 Ok(())
             })?;
             let subword = t.g.bnot(full);
-            t.guarded(Some(subword), |t| t.bda_store_bits(aligned, keep, raw))
+            t.guarded(Some(subword), |t| {
+                t.bda_store_bits(e.aligned, e.keep, e.raw)
+            })
         })
+    }
+
+    /// Encode and store one component of a format store (`typed_store_encoded`).
+    /// `address` is the byte offset in the buffer and its device address.
+    fn typed_store(
+        &mut self,
+        buf: &Buf,
+        address: (u32, u32),
+        format: u32,
+        j: u32,
+        source: (u32, bool),
+        active: Option<u32>,
+    ) -> R<()> {
+        let e = self.typed_encode(buf, address, format, j, source, active);
+        self.typed_store_encoded(&e)
+    }
+
+    /// The four components of a non-d16 `buffer_store_format_xyzw`, together.
+    ///
+    /// A plain dword store writes whole dwords with no atomic at all when the runtime
+    /// store covers each dword it touches entirely: count 4, component width 8/16/32 bits
+    /// (not `PACKED`), the base address 4-aligned, the whole element in bounds, and the
+    /// lane active. Then every byte of each touched dword belongs to this invocation, so
+    /// no read-modify-write can race a sub-dword writer, and `count * bits` is 32, 64 or
+    /// 128 bits (1, 2 or 4 aligned dwords) which the components' already-shifted raw bits
+    /// OR together into. Everything else — count < 4, `PACKED`, unaligned address, a
+    /// partial dword past the buffer end, sub-dword elements — keeps the per-component
+    /// CAS path. A per-lane `active` mask guards the plain stores exactly as it guards the
+    /// CAS path: masked-off lanes skip the whole element, active lanes write whole dwords.
+    fn typed_store_xyzw(
+        &mut self,
+        buf: &Buf,
+        address: (u32, u32),
+        format: u32,
+        values: [u32; 4],
+        active: Option<u32>,
+    ) -> R<()> {
+        let enc = [
+            self.typed_encode(buf, address, format, 0, (values[0], false), active),
+            self.typed_encode(buf, address, format, 1, (values[1], false), active),
+            self.typed_encode(buf, address, format, 2, (values[2], false), active),
+            self.typed_encode(buf, address, format, 3, (values[3], false), active),
+        ];
+        if self.typed_store_cas() {
+            for e in &enc {
+                self.typed_store_encoded(e)?;
+            }
+            return Ok(());
+        }
+        let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
+        let (zero, three, four, seven) = (self.g.k(0), self.g.k(3), self.g.k(4), self.g.k(7));
+        let count = self.g.op(Op::BitwiseAnd, tu, &[format, seven]);
+        let shift3 = self.g.op(Op::ShiftRightLogical, tu, &[format, three]);
+        let log2 = self.g.op(Op::BitwiseAnd, tu, &[shift3, three]);
+        let count4 = self.g.op(Op::IEqual, tb, &[count, four]);
+        let packed_log2 = self.g.k(PACKED);
+        let packed = self.g.op(Op::IEqual, tb, &[log2, packed_log2]);
+        let widths = self.g.bnot(packed);
+        // The base device address: component 0 is at `base`, and with a 4-aligned base
+        // every component starts at its natural offset within a dword.
+        let low = self.g.op(Op::UConvert, tu, &[address.1]);
+        let byte = self.g.op(Op::BitwiseAnd, tu, &[low, three]);
+        let aligned0 = self.g.op(Op::IEqual, tb, &[byte, zero]);
+        // enc[3].valid is (3 < count) && (off + 4 * size <= buf.size) && active: with
+        // count 4 that end is the whole element's end.
+        let ok = self.g.op(Op::LogicalAnd, tb, &[count4, widths]);
+        let ok = self.g.op(Op::LogicalAnd, tb, &[ok, aligned0]);
+        let ok = self.g.op(Op::LogicalAnd, tb, &[ok, enc[3].valid]);
+        self.guarded(Some(ok), |t| {
+            let (tu, tb) = (t.g.t_u32(), t.g.t_bool());
+            let thirty_two = t.g.k(32);
+            let is32 = t.g.op(Op::IEqual, tb, &[enc[0].bits, thirty_two]);
+            t.guarded(Some(is32), |t| {
+                for e in &enc {
+                    t.bda_store_u32(e.aligned, e.raw);
+                }
+                Ok(())
+            })?;
+            let two = t.g.k(16);
+            let is16 = t.g.op(Op::IEqual, tb, &[enc[0].bits, two]);
+            let d0_16 = t.g.op(Op::BitwiseOr, tu, &[enc[0].raw, enc[1].raw]);
+            let d1_16 = t.g.op(Op::BitwiseOr, tu, &[enc[2].raw, enc[3].raw]);
+            t.guarded(Some(is16), |t| {
+                t.bda_store_u32(enc[0].aligned, d0_16);
+                t.bda_store_u32(enc[2].aligned, d1_16);
+                Ok(())
+            })?;
+            let eight = t.g.k(8);
+            let is8 = t.g.op(Op::IEqual, tb, &[enc[0].bits, eight]);
+            let d0_8 = t.g.op(Op::BitwiseOr, tu, &[enc[0].raw, enc[1].raw]);
+            let d0_8 = t.g.op(Op::BitwiseOr, tu, &[d0_8, enc[2].raw]);
+            let d0_8 = t.g.op(Op::BitwiseOr, tu, &[d0_8, enc[3].raw]);
+            t.guarded(Some(is8), |t| {
+                t.bda_store_u32(enc[0].aligned, d0_8);
+                Ok(())
+            })?;
+            Ok(())
+        })?;
+        let fall = self.g.bnot(ok);
+        self.guarded(Some(fall), |t| {
+            for e in &enc {
+                t.typed_store_encoded(e)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// `NATIV64_TYPED_STORE_CAS=1` (`Host::typed_store_cas`): force the old per-component
+    /// CAS path for format stores, kept for A/B runs.
+    fn typed_store_cas(&self) -> bool {
+        self.host.typed_store_cas
     }
 
     /// Atomically replace the selected bits of an aligned dword, with relaxed device scope.
@@ -3431,8 +3567,19 @@ impl<'a> Tr<'a> {
                 } else {
                     c.active
                 };
-                for (j, value) in data.into_iter().enumerate() {
-                    self.typed_store(&buf, (off, base), format, j as u32, (value, d16), active)?;
+                if d16 {
+                    for (j, value) in data.into_iter().enumerate() {
+                        self.typed_store(
+                            &buf,
+                            (off, base),
+                            format,
+                            j as u32,
+                            (value, true),
+                            active,
+                        )?;
+                    }
+                } else {
+                    self.typed_store_xyzw(&buf, (off, base), format, data, active)?;
                 }
                 return Ok(Some(out));
             }

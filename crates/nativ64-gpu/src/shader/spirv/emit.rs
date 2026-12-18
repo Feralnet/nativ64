@@ -877,6 +877,9 @@ pub struct Host {
     /// Mesh output counts from `m0` of the allocation request instead of the declared maxima
     /// (`NATIV64_MESH_ALLOC_COUNTS=1`, `emit::mesh`): the old path, kept for A/B runs.
     pub mesh_alloc_counts: bool,
+    /// Force the old per-component CAS lowering of `buffer_store_format_xyzw`
+    /// (`NATIV64_TYPED_STORE_CAS=1`): the old path, kept for A/B runs.
+    pub typed_store_cas: bool,
     /// `shaderIntegerDotProduct`: packed 4x8-bit dot products in one instruction.
     pub integer_dot: bool,
     /// A module with more guarded loads than this, and under `branchless_below_words` with a
@@ -903,6 +906,7 @@ impl Default for Host {
             resource_min_lod: true,
             compute_derivatives: Some(ComputeDerivatives::Khr),
             mesh_alloc_counts: false,
+            typed_store_cas: false,
             integer_dot: true,
             branched_loads: BRANCHED_LOADS,
             branchless_below_words: BRANCHLESS_BELOW_WORDS,
@@ -922,6 +926,13 @@ pub fn paired_waves_env() -> bool {
 pub fn mesh_alloc_counts_env() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("NATIV64_MESH_ALLOC_COUNTS").as_deref() == Ok("1"))
+}
+
+/// `NATIV64_TYPED_STORE_CAS=1` (read once): `Host::typed_store_cas` for the run, the old
+/// per-component CAS path for `buffer_store_format_xyzw`.
+pub fn typed_store_cas_env() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NATIV64_TYPED_STORE_CAS").as_deref() == Ok("1"))
 }
 
 /// Translates a structured program to the probe module.

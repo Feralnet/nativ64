@@ -90,7 +90,7 @@ fn program_spec(prefix: &[&str], load: &[u8], n: usize, spec: &CsSpec) -> Parsed
 
 fn check(t: &Translated, input: u32, base: u32, first: usize, n: usize) {
     assert!(!t.memory_addresses);
-    let (vm, user) = machine(input, base);
+    let (mut vm, user) = machine(input, base);
     assert_eq!(vm.run(&t.words), picks(n).map(|j| user[first + j]));
 }
 

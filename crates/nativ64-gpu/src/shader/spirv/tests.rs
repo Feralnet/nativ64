@@ -6197,6 +6197,7 @@ pub(crate) mod stage {
     mod paired;
     mod pixel_wave32;
     mod pixel_wqm;
+    mod typed_store;
     mod uniform_barrier;
     mod user_data;
     mod vm;
