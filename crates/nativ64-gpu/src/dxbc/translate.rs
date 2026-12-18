@@ -3128,18 +3128,20 @@ impl Tx<'_> {
         }
     }
 
-    /// Word index of an element: `idx * stride + off / 4` (`idx` for structured buffers only).
+    /// Word index of an element: `(idx * stride + off) / 4`, computed in bytes and shifted once
+    /// (`idx` for structured buffers only; `stride` is in words). The byte-domain form is exact
+    /// (a structured stride is a multiple of 4) and keeps one shift at the end.
     fn word_of(&mut self, stride: u32, idx: Option<u32>, off: u32) -> u32 {
         let u = self.scalar(K::U);
         let two = self.cu(2);
-        let w = self.def(Op::ShiftRightLogical, u, &[off, two]);
         match idx {
             Some(ix) if stride > 0 => {
-                let st = self.cu(stride);
+                let st = self.cu(stride * 4);
                 let m = self.def(Op::IMul, u, &[ix, st]);
-                self.def(Op::IAdd, u, &[m, w])
+                let a = self.def(Op::IAdd, u, &[m, off]);
+                self.def(Op::ShiftRightLogical, u, &[a, two])
             }
-            _ => w,
+            _ => self.def(Op::ShiftRightLogical, u, &[off, two]),
         }
     }
 
