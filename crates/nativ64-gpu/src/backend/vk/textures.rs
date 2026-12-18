@@ -158,7 +158,7 @@ pub(super) struct TexState {
     /// was replaced, evicted or released, or an entry was classified again.
     rewrite: HashSet<u32>,
     /// The registry indices the draws of the submission can read (`residency::scan`).
-    pub(super) wanted: HashSet<u32>,
+    pub(super) wanted: super::residency::Wanted,
     /// The heaps a shader of the submission can index anywhere (`residency::Scan::whole`).
     pub(super) whole: Vec<super::residency::Heap>,
     /// By registry index, the last frame whose submission had a shader sample it, as the GPU
@@ -235,7 +235,7 @@ const FRAME_SUBMISSIONS: u64 = 256;
 impl TexState {
     /// The resources that the views of registry `indices` read (shader resource views) and
     /// have unordered access to, once each.
-    pub(super) fn views_of_resources(&self, indices: &HashSet<u32>) -> (Vec<usize>, Vec<usize>) {
+    pub(super) fn views_of_resources(&self, indices: &[u32]) -> (Vec<usize>, Vec<usize>) {
         let (mut sampled, mut unordered) = (Vec::new(), Vec::new());
         for &i in indices {
             match self.entries.get(i as usize) {
@@ -1963,7 +1963,9 @@ impl<'g> VkBackend<'g> {
             .copied()
             .filter(|i| !self.tex.wanted.contains(i) && !self.has_view(*i))
             .collect();
-        self.tex.wanted.extend(self.tex.sampled.keys().copied());
+        for &i in self.tex.sampled.keys() {
+            self.tex.wanted.insert(i);
+        }
         lazy
     }
 
@@ -2017,7 +2019,7 @@ impl<'g> VkBackend<'g> {
         // 2. images and uploads: of what the draws can read
         let mut uploaded = false;
         let (mut resources, mut placed, mut storage) = (Vec::new(), Vec::new(), Vec::new());
-        for &i in &self.tex.wanted {
+        for &i in &self.tex.wanted.indices {
             match self.tex.entries.get(i as usize) {
                 Some(Entry::Texture { res, .. }) => resources.push(*res),
                 Some(Entry::Storage { res, .. }) => {
@@ -2097,9 +2099,8 @@ impl<'g> VkBackend<'g> {
             .chain(fresh.iter().copied())
             .map(|i| i as usize)
             .collect();
-        let wanted: Vec<u32> = self.tex.wanted.iter().copied().collect();
-        for i in wanted {
-            let i = i as usize;
+        for at in 0..self.tex.wanted.indices.len() {
+            let i = self.tex.wanted.indices[at] as usize;
             if i < end && !again.contains(&i) {
                 let view = self.view_of(i);
                 let storage = matches!(self.tex.entries[i], Entry::Storage { .. })
@@ -3668,7 +3669,7 @@ pub(super) mod tests {
             views: vec![],
         };
         s.draw(&Default::default(), 1, 0, &[heap], &reads);
-        assert!(s.finish().wanted.is_empty());
+        assert!(s.finish(Default::default()).wanted.indices.is_empty());
         // SAFETY: a slot of the table above.
         let index = unsafe { crate::d3d12::descriptor::registry_index_at(t) }.unwrap();
         assert_eq!(heap_indices(&[heap]), vec![index]);
@@ -4011,7 +4012,7 @@ pub(super) mod tests {
         let wanted = |ranges| {
             let mut s = super::super::residency::Scanner::default();
             s.table(&sig(ranges), 0, t, None);
-            s.finish().wanted
+            HashSet::from_iter(s.finish(Default::default()).wanted.indices)
         };
         // one SRV at slot 1: neither its neighbours nor a sampler range
         let w = wanted(vec![range(0, 1, 1), range(3, 1, 2)]);

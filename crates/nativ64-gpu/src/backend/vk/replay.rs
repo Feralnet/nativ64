@@ -714,7 +714,11 @@ impl<'g> VkBackend<'g> {
         if draws > 0 {
             // what the draws can read gets an image; the rest stays out of device memory
             let prep = super::profile::exec_timer(super::profile::Exec::PrepNs);
-            let scan = super::residency::scan(lists, &mut self.tex.reads);
+            let scan = super::residency::scan(
+                lists,
+                &mut self.tex.reads,
+                std::mem::take(&mut self.tex.wanted),
+            );
             self.tex.wanted = scan.wanted;
             self.tex.whole = scan.whole;
             let lazy = if self.tex.whole.is_empty() {
@@ -1490,7 +1494,7 @@ impl<'g> VkBackend<'g> {
             self.draw.arena_bytes() >> 10,
             s.released,
             s.evictions,
-            self.tex.wanted.len(),
+            self.tex.wanted.indices.len(),
             keys.len(),
             addresses,
             s.mesh_dispatches,

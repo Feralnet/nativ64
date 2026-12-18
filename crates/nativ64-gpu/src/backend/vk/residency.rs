@@ -75,16 +75,68 @@ pub(super) struct Scanner {
     capped: bool,
 }
 
+/// Registry indices are dense. A bit per index avoids a hash lookup for every
+/// occurrence in a large table. Keep the list in first-seen order for extras,
+/// and use a sparse fallback so a stray tag cannot allocate 512 MiB.
+#[derive(Default)]
+pub(super) struct Wanted {
+    pub(super) indices: Vec<u32>,
+    bits: Vec<u64>,
+    high: HashSet<u32>,
+}
+
+impl Wanted {
+    const LIMIT: u32 = 1 << 20;
+
+    pub(super) fn clear(&mut self) {
+        self.indices.clear();
+        self.bits.fill(0);
+        self.high.clear();
+    }
+
+    pub(super) fn contains(&self, &i: &u32) -> bool {
+        if i >= Self::LIMIT {
+            return self.high.contains(&i);
+        }
+        self.bits
+            .get(i as usize / 64)
+            .is_some_and(|b| b & (1 << (i % 64)) != 0)
+    }
+
+    pub(super) fn insert(&mut self, i: u32) {
+        if i >= Self::LIMIT {
+            if !self.high.insert(i) {
+                return;
+            }
+        } else {
+            let at = i as usize / 64;
+            if at >= self.bits.len() {
+                self.bits.resize(at + 1, 0);
+            }
+            let mask = 1 << (i % 64);
+            if self.bits[at] & mask != 0 {
+                return;
+            }
+            self.bits[at] |= mask;
+        }
+        self.indices.push(i);
+    }
+}
+
 /// What the draws of a submission can read of the descriptor heaps.
 pub(super) struct Scan {
     /// The registry indices the root tables reach.
-    pub(super) wanted: HashSet<u32>,
+    pub(super) wanted: Wanted,
     /// The heaps a shader can index anywhere (`heap_indices`).
     pub(super) whole: Vec<Heap>,
 }
 
 /// What the draws of `lists` can read.
-pub(super) fn scan(lists: &[Vec<Command>], reads: &mut HashMap<u64, HeapReads>) -> Scan {
+pub(super) fn scan(
+    lists: &[Vec<Command>],
+    reads: &mut HashMap<u64, HeapReads>,
+    wanted: Wanted,
+) -> Scan {
     let mut s = Scanner::default();
     for list in lists {
         let mut args = RootArgs::default();
@@ -145,24 +197,21 @@ pub(super) fn scan(lists: &[Vec<Command>], reads: &mut HashMap<u64, HeapReads>) 
             }
         }
     }
-    s.finish()
+    s.finish(wanted)
 }
 
 /// The registry indices the slots of `heaps` hold, in slot order, once each.
 pub(super) fn heap_indices(heaps: &[Heap]) -> Vec<u32> {
-    let mut seen = HashSet::default();
-    let mut out = Vec::new();
+    let mut seen = Wanted::default();
     for h in heaps {
         for at in (h.start..h.end).step_by(VIEW_SLOT as usize) {
             // SAFETY: inside the heap.
             if let Some(index) = unsafe { registry_index_at(at) } {
-                if seen.insert(index) {
-                    out.push(index);
-                }
+                seen.insert(index);
             }
         }
     }
-    out
+    seen.indices
 }
 
 /// What the pipeline object `ptr` reads, by its serial.
@@ -327,8 +376,8 @@ impl Scanner {
         }
     }
 
-    pub(super) fn finish(mut self) -> Scan {
-        let mut wanted = HashSet::default();
+    pub(super) fn finish(mut self, mut wanted: Wanted) -> Scan {
+        wanted.clear();
         self.visit(|at| {
             // SAFETY: slots validated above in the same scan, before recording.
             if let Some(index) = unsafe { registry_index_at(at) } {
@@ -346,6 +395,32 @@ impl Scanner {
 mod tests {
     use super::*;
     use crate::d3d12::descriptor::VIEW_TAG;
+
+    #[test]
+    fn steady_scans_reuse_storage_and_forget_old_indices() {
+        let mut wanted = Wanted::default();
+        for _ in 0..2 {
+            for i in 0..357_000 {
+                wanted.insert(i);
+            }
+        }
+        assert_eq!(wanted.indices.len(), 357_000);
+        assert!(wanted.high.is_empty());
+        let storage = (wanted.bits.as_ptr(), wanted.indices.as_ptr());
+        wanted.clear();
+        for i in 1..357_000 {
+            wanted.insert(i);
+        }
+        assert_eq!(storage, (wanted.bits.as_ptr(), wanted.indices.as_ptr()));
+        assert!(!wanted.contains(&0));
+        for _ in 0..2 {
+            wanted.insert(u32::MAX);
+        }
+        assert_eq!(wanted.high.len(), 1);
+        assert_eq!(wanted.indices.len(), 357_000);
+        wanted.clear();
+        assert!(!wanted.contains(&u32::MAX));
+    }
 
     #[test]
     fn overlapping_tables_cost_one_read_per_slot() {
@@ -371,10 +446,10 @@ mod tests {
             let heap = Heap::new(words.as_ptr() as u64, 2);
             let mut s = Scanner::default();
             s.slots(heap.start, 2, Some(heap));
-            s.finish().wanted
+            s.finish(Wanted::default()).wanted.indices
         };
-        assert_eq!(wanted(&words), HashSet::from_iter([17]));
+        assert_eq!(wanted(&words), [17]);
         words[..2].copy_from_slice(&[VIEW_TAG, 42]);
-        assert_eq!(wanted(&words), HashSet::from_iter([42]));
+        assert_eq!(wanted(&words), [42]);
     }
 }

@@ -722,7 +722,7 @@ fn mesh_residency_scans_graphics_tables_for_both_commands() {
             },
             command,
         ]];
-        let wanted = super::residency::scan(&lists, &mut Default::default());
+        let wanted = super::residency::scan(&lists, &mut Default::default(), Default::default());
         assert!(wanted.wanted.contains(&gfx_index));
         assert!(!wanted.wanted.contains(&cs_index));
     }
