@@ -208,9 +208,11 @@ static QUEUED: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 #[cfg(test)]
 static TEST_DESTROYS: AtomicUsize = AtomicUsize::new(0);
 
-/// Map entries visited by eviction scans (tests).
 #[cfg(test)]
-static TEST_EVICT_SCAN_ITEMS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    /// Map entries visited by this thread's eviction scans (tests run in parallel).
+    static TEST_EVICT_SCAN_ITEMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// `(jobs, words)` waiting for a compile thread.
 pub fn queued() -> (usize, usize) {
@@ -1499,7 +1501,7 @@ fn evict_scan<'a>(
         return Scan::KnownEmpty;
     }
     #[cfg(test)]
-    TEST_EVICT_SCAN_ITEMS.fetch_add(map.len(), Ordering::Relaxed);
+    TEST_EVICT_SCAN_ITEMS.set(TEST_EVICT_SCAN_ITEMS.get() + map.len());
     let rows = map
         .iter()
         .filter(|(k, _)| Some(*k) != protect)
@@ -4244,7 +4246,7 @@ mod residency_tests {
             );
         }
         let words = 1000 * 1000;
-        let before = TEST_EVICT_SCAN_ITEMS.load(Ordering::Relaxed);
+        let before = TEST_EVICT_SCAN_ITEMS.get();
         for _ in 0..10_000 {
             assert!(matches!(
                 evict_scan(&map, None, words, map.len(), 1, None),
@@ -4252,7 +4254,7 @@ mod residency_tests {
             ));
         }
         assert_eq!(
-            TEST_EVICT_SCAN_ITEMS.load(Ordering::Relaxed),
+            TEST_EVICT_SCAN_ITEMS.get(),
             before,
             "steady state under budget: no map entry visited"
         );
@@ -4262,10 +4264,7 @@ mod residency_tests {
             panic!("over the word budget: the scan must run")
         };
         assert_eq!(rows.len(), 1000);
-        assert_eq!(
-            TEST_EVICT_SCAN_ITEMS.load(Ordering::Relaxed),
-            before + 1000
-        );
+        assert_eq!(TEST_EVICT_SCAN_ITEMS.get(), before + 1000);
         // the protected key is still excluded from the scan
         let protect = (0u64, false, Vec::new(), 32);
         let Scan::Rows(rows) = evict_scan(&map, Some(&protect), over, map.len(), 1, None) else {
@@ -4290,7 +4289,7 @@ mod residency_tests {
             );
         }
         let over_count = map.len(); // 2500 > resident_count_budget()
-        let before = TEST_EVICT_SCAN_ITEMS.load(Ordering::Relaxed);
+        let before = TEST_EVICT_SCAN_ITEMS.get();
         let mut known_empty_at = None;
         for _ in 0..10_000 {
             match evict_scan(&map, None, 0, over_count, 5, known_empty_at) {
@@ -4308,12 +4307,12 @@ mod residency_tests {
             }
         }
         assert!(
-            TEST_EVICT_SCAN_ITEMS.load(Ordering::Relaxed) - before <= map.len(),
+            TEST_EVICT_SCAN_ITEMS.get() - before <= map.len(),
             "done_through unchanged: at most one scan over 10,000 lookups"
         );
         // when done_through moves past the stamps, the entries become eligible and the scan
         // runs again, evicting down to the count budget
-        let before = TEST_EVICT_SCAN_ITEMS.load(Ordering::Relaxed);
+        let before = TEST_EVICT_SCAN_ITEMS.get();
         let Scan::Rows(rows) = evict_scan(&map, None, 0, over_count, 11, known_empty_at) else {
             panic!("done moved: the scan must run again")
         };
@@ -4324,9 +4323,6 @@ mod residency_tests {
             .collect();
         let picks = lru_evict(&resident, 11, usize::MAX, resident_count_budget());
         assert_eq!(picks.len(), 2500 - resident_count_budget());
-        assert_eq!(
-            TEST_EVICT_SCAN_ITEMS.load(Ordering::Relaxed),
-            before + map.len()
-        );
+        assert_eq!(TEST_EVICT_SCAN_ITEMS.get(), before + map.len());
     }
 }
