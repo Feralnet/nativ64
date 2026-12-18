@@ -2370,7 +2370,7 @@ mod tests {
             let last = pages[VIEWED - 1];
             let at = b + (VIEWED - 1) * PHYSICAL_PAGE;
             let mut racer = std::thread::spawn(move || {
-                let mut p = [other];
+                let p = [other];
                 let mut q = [last];
                 while !STOP.load(SeqCst) {
                     let _ = XMemMapPhysicalPages(at as *mut c_void, 1, p.as_ptr());
@@ -2417,7 +2417,7 @@ mod tests {
                 let _ =
                     nativ64::api_ms_win_core_memory::free(probe as usize, PHYSICAL_PAGE, 0x4000);
                 let racer2 = std::thread::spawn(move || {
-                    let mut p = [other];
+                    let p = [other];
                     let mut q = [last];
                     while !STOP.load(SeqCst) {
                         let _ = XMemMapPhysicalPages(at as *mut c_void, 1, p.as_ptr());
