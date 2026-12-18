@@ -1,12 +1,48 @@
 //! `api-ms-win-core-threadpool`: the work objects of the system thread pool
 //! (`CreateThreadpoolWork`, `SubmitThreadpoolWork`, `WaitForThreadpoolWorkCallbacks`,
-//! `CloseThreadpoolWork`) and the callback-instance calls a work callback may make
+//! `CloseThreadpoolWork`), its timer objects (`CreateThreadpoolTimer`, `SetThreadpoolTimer`,
+//! `SetThreadpoolTimerEx`, `IsThreadpoolTimerSet`, `WaitForThreadpoolTimerCallbacks`,
+//! `CloseThreadpoolTimer`) and the callback-instance calls a callback may make
 //! (`CallbackMayRunLong`, `DisassociateCurrentThreadFromCallback`).
 //!
 //! One process-wide pool, made on the first submission: `min(CPUs, cap)` host threads running
 //! guest `extern "win64"` callbacks between the thread hooks (as `xasync` does), a FIFO queue,
 //! and growth by one thread on `CallbackMayRunLong`, or on submission when every worker is
 //! busy, up to the default pool's maximum (500). Nothing creates a thread per item.
+//!
+//! A timer is a due time and an optional period. One process-wide scheduler thread, started by
+//! the first `SetThreadpoolTimer`, keeps the pending timers in a min-heap, waits until the
+//! earliest is due, and queues its callback onto the same pool queue as a work item. The
+//! callback itself runs on a pool worker with the same `PTP_CALLBACK_INSTANCE` as a work
+//! callback. A relative due time (`negative`, 100 ns units) counts from the call; zero or a
+//! positive absolute FILETIME expires immediately or at that time since 1601 (UTC). A NULL
+//! due time stops the timer from queueing new callbacks while callbacks already queued still
+//! run, as the documentation says. A period of zero fires once; a positive period re-arms
+//! for the next period after queueing each callback, skipping missed periods rather than
+//! queueing a burst. `msWindowLength` is accepted and has no effect (callbacks fire at the
+//! due time, which is within the window the system would otherwise delay them by).
+//! `IsThreadpoolTimerSet` reports whether the most recent set passed a non-NULL due time,
+//! including after a one-shot has fired, as documented. `SetThreadpoolTimerEx` returns TRUE
+//! when the timer's previous state was "set" and no callback is queued or in progress (MSDN's
+//! `SetThreadpoolTimerEx` remark, and Wine's `tp_set_timer` returns its `timer_set` flag which
+//! stays TRUE after a one-shot fires); it returns FALSE when the timer was not set, or when its
+//! previous state was set and a callback is in progress or about to commence. A handle closed
+//! concurrently with `SetThreadpoolTimerEx` (or any `SetThreadpoolTimer*` call) is caller misuse:
+//! the lookup fails, the call returns FALSE (with `ERROR_INVALID_PARAMETER`), and the closed
+//! object is never re-armed.
+//!
+//! Stale scheduler entries are pruned under the scheduler mutex whenever a timer is replaced or
+//! cancelled and when `CloseThreadpoolTimer` closes it, so resetting a long timer repeatedly does
+//! not grow the heap without bound. Generations are taken while `timer.schedule` is held, so
+//! generation-number order equals commit order; pruning is one-directional on that generation (a
+//! call only ever removes entries strictly older than its own), and `schedule_entry` re-checks the
+//! timer's current generation under the scheduler mutex *before* pruning or pushing, so a call
+//! preempted between committing its generation and reaching the heap cannot delete a newer
+//! generation's entry (nor push its own stale one). The scheduler thread is started by the first
+//! `SetThreadpoolTimer*` call; a failed spawn is retried on the next call (and that call leaves
+//! the timer's `pending` false, so it does not claim a schedule that does not exist), and a host
+//! panic in the scheduler loop is caught, logged once, and the loop continues (a timer whose
+//! firing was in progress when the panic happened may miss that one firing).
 //!
 //! A `PTP_CALLBACK_ENVIRON` is accepted as NULL or as the all-default object
 //! (`InitializeThreadpoolEnvironment`); an environment naming a custom pool, cleanup group,
@@ -32,9 +68,13 @@
 //! all, and a guest SEH throw is dispatched inside the guest frame (it never unwinds host
 //! frames); that case ends in a process abort rather than in a wedged pool.
 //!
-//! Lock order is `pool.queue` then `work.state`, and nothing takes them the other way round. A
-//! run's counted state changes only inside a critical section that holds `pool.queue`: it is
-//! queued and pushed together, and dequeued and marked associated together, so a run is never
+//! Lock order is `pool.queue` then `work.state` (or a timer's `schedule` then its `state`), the
+//! `timers()` map then a timer's `schedule` (CloseThreadpoolTimer holds the map lock while
+//! taking `schedule`), and the scheduler mutex then a timer's `schedule` (schedule_entry
+//! re-checks the generation while holding the scheduler mutex); nothing takes them the other way
+//! round. The scheduler mutex is never taken while `pool.queue`, `timers()` or `schedule` is
+//! held, and is not held while `pool.queue` or `state` is taken. A run's counted state changes only inside a critical section that holds `pool.queue`: it
+//! is queued and pushed together, and dequeued and marked associated together, so a run is never
 //! counted as neither queued nor running. A cancelling wait makes its "is this object quiet?"
 //! decision while holding `pool.queue` too, so a `SubmitThreadpoolWork` racing the cancel is
 //! either seen and dropped or lands after the wait has returned.
@@ -57,10 +97,12 @@
 use crate::api_ms_win_core_errorhandling::set_last_error;
 use crate::api_ms_win_core_processthreads::GetCurrentThreadId;
 use crate::handles::spawn_guest;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
 /// `RtlNtStatusToDosError(STATUS_UNSUCCESSFUL)`, which the Win32 wrapper reports when
@@ -121,8 +163,81 @@ impl Drop for Work {
     }
 }
 
+/// A timer object. The handle the title holds is the address of its `Arc`.
+struct Timer {
+    callback: WorkCallback,
+    context: usize,
+    state: Mutex<WorkState>,
+    wake: Condvar,
+    schedule: Mutex<TimerSchedule>,
+}
+
+struct TimerSchedule {
+    /// Whether the most recent `SetThreadpoolTimer*` passed a non-NULL due time
+    /// (`IsThreadpoolTimerSet`).
+    set: bool,
+    /// Whether the scheduler still has a due time to fire for this timer.
+    pending: bool,
+    /// Identifies the current schedule entry; old heap entries are ignored.
+    generation: u64,
+    period_ms: u32,
+    /// Set by `CloseThreadpoolTimer`; a racing `SetThreadpoolTimer*` that already resolved the
+    /// `Arc` before the close must not re-arm a closed timer.
+    closed: bool,
+}
+
+impl TimerSchedule {
+    const fn new() -> TimerSchedule {
+        TimerSchedule {
+            set: false,
+            pending: false,
+            generation: 0,
+            period_ms: 0,
+            closed: false,
+        }
+    }
+}
+
+#[cfg(test)]
+static LIVE_TIMERS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static TIMER_DROPPED: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        {
+            *lock(&TIMER_DROPPED.0) += 1;
+            LIVE_TIMERS.fetch_sub(1, SeqCst);
+            TIMER_DROPPED.1.notify_all();
+        }
+    }
+}
+
+/// One item on the pool queue: either a submitted work run or a timer firing.
+enum Job {
+    Work(Arc<Work>),
+    Timer(Arc<Timer>),
+}
+
+impl Job {
+    fn counts(&self) -> &Mutex<WorkState> {
+        match self {
+            Job::Work(work) => &work.state,
+            Job::Timer(timer) => &timer.state,
+        }
+    }
+
+    fn wake(&self) -> &Condvar {
+        match self {
+            Job::Work(work) => &work.wake,
+            Job::Timer(timer) => &timer.wake,
+        }
+    }
+}
+
 struct QueueState {
-    jobs: VecDeque<Arc<Work>>,
+    jobs: VecDeque<Job>,
     workers: usize,
     /// Workers inside a callback right now.
     busy: usize,
@@ -162,6 +277,19 @@ fn lookup(handle: *mut c_void) -> Option<Arc<Work>> {
         return None;
     }
     lock(registry()).get(&(handle as usize)).cloned()
+}
+
+static TIMERS: OnceLock<Mutex<HashMap<usize, Arc<Timer>>>> = OnceLock::new();
+
+fn timers() -> &'static Mutex<HashMap<usize, Arc<Timer>>> {
+    TIMERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lookup_timer(handle: *mut c_void) -> Option<Arc<Timer>> {
+    if handle.is_null() {
+        return None;
+    }
+    lock(timers()).get(&(handle as usize)).cloned()
 }
 
 fn workers_target(max: usize) -> usize {
@@ -211,22 +339,22 @@ fn ensure_started(
 fn worker() {
     let pool = pool();
     loop {
-        let work = {
+        let job = {
             let mut state = lock(&pool.queue);
             loop {
-                if let Some(work) = state.jobs.pop_front() {
+                if let Some(job) = state.jobs.pop_front() {
                     state.busy += 1;
                     // Dequeue and the transition to "running" are one critical section (order
-                    // `pool.queue` then `work.state`): a run counts as queued or as associated
-                    // at every instant, so a cancelling wait can never find the object idle
-                    // with a callback already dispatched.
+                    // `pool.queue` then the object's state): a run counts as queued or as
+                    // associated at every instant, so a cancelling wait can never find the
+                    // object idle with a callback already dispatched.
                     {
-                        let mut counters = lock(&work.state);
+                        let mut counters = lock(job.counts());
                         counters.queued -= 1;
                         counters.associated += 1;
-                        work.wake.notify_all();
+                        job.wake().notify_all();
                     }
-                    break work;
+                    break job;
                 }
                 state = pool.ready.wait(state).unwrap_or_else(|e| e.into_inner());
             }
@@ -235,14 +363,36 @@ fn worker() {
         // guest callback) to drive the ordering deterministically.
         #[cfg(test)]
         dispatch_hook::park_before_callback();
-        run_job(work);
+        run_job(job);
         lock(&pool.queue).busy -= 1;
     }
 }
 
-fn run_job(work: Arc<Work>) {
+fn run_job(job: Job) {
+    let (owner, callback, context, object, kind) = match job {
+        Job::Work(work) => {
+            let owner = InstanceOwner::Work(work.clone());
+            (
+                owner,
+                work.callback,
+                work.context,
+                Arc::as_ptr(&work) as *mut c_void,
+                "work",
+            )
+        }
+        Job::Timer(timer) => {
+            let owner = InstanceOwner::Timer(timer.clone());
+            (
+                owner,
+                timer.callback,
+                timer.context,
+                Arc::as_ptr(&timer) as *mut c_void,
+                "timer",
+            )
+        }
+    };
     let instance = Box::into_raw(Box::new(Instance {
-        work: work.clone(),
+        owner,
         // SAFETY: a leaf syscall wrapper.
         thread: unsafe { GetCurrentThreadId() },
         associated: AtomicBool::new(true),
@@ -252,34 +402,59 @@ fn run_job(work: Arc<Work>) {
     // unwind out of a pool worker: the guard below keeps the accounting honest on every exit
     // path, and the panic is caught here so no panic crosses the FFI boundary.
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        (work.callback)(
-            instance.cast(),
-            work.context as *mut c_void,
-            Arc::as_ptr(&work) as *mut c_void,
-        );
+        callback(instance.cast(), context as *mut c_void, object);
     }))
     .is_err();
     // The callback may have disassociated itself, which already decremented the count.
     let instance = unsafe { Box::from_raw(instance) };
     if instance.associated.load(SeqCst) {
-        let mut state = lock(&work.state);
-        state.associated -= 1;
-        work.wake.notify_all();
+        instance.owner.decrement();
     }
     if panicked {
         // Visible, once, and in the log rather than across FFI: a callback that unwinds still
         // returns its worker to the pool, and every waiter on this object is released.
-        log_once(
-            "callback-panicked",
-            "threadpool: a work callback panicked; the run was accounted for and the worker \
-             returned to the pool",
-        );
+        if kind == "timer" {
+            log_once(
+                "timer-callback-panicked",
+                "threadpool: a timer callback panicked; the run was accounted for and the \
+                 worker returned to the pool",
+            );
+        } else {
+            log_once(
+                "callback-panicked",
+                "threadpool: a work callback panicked; the run was accounted for and the worker \
+                 returned to the pool",
+            );
+        }
+    }
+}
+
+/// The object a callback instance belongs to: a work object or a timer.
+enum InstanceOwner {
+    Work(Arc<Work>),
+    Timer(Arc<Timer>),
+}
+
+impl InstanceOwner {
+    fn decrement(&self) {
+        match self {
+            InstanceOwner::Work(work) => {
+                let mut state = lock(&work.state);
+                state.associated -= 1;
+                work.wake.notify_all();
+            }
+            InstanceOwner::Timer(timer) => {
+                let mut state = lock(&timer.state);
+                state.associated -= 1;
+                timer.wake.notify_all();
+            }
+        }
     }
 }
 
 /// A callback instance: private to one run of one callback.
 struct Instance {
-    work: Arc<Work>,
+    owner: InstanceOwner,
     thread: u32,
     associated: AtomicBool,
     may_run_long: AtomicBool,
@@ -295,7 +470,10 @@ fn cancel_and_wait(work: &Arc<Work>) {
         // `work.state`, as everywhere else.
         let mut queue = lock(&pool.queue);
         let before = queue.jobs.len();
-        queue.jobs.retain(|job| Arc::as_ptr(job) as usize != target);
+        queue.jobs.retain(|job| match job {
+            Job::Work(queued) => Arc::as_ptr(queued) as usize != target,
+            Job::Timer(_) => true,
+        });
         let removed = before - queue.jobs.len();
         let mut state = lock(&work.state);
         if removed > 0 {
@@ -317,8 +495,38 @@ fn cancel_and_wait(work: &Arc<Work>) {
     }
 }
 
-// Windows x64 `TP_CALLBACK_ENVIRON` fields. A version 1 environment is 56 bytes, a version 3
-// one (`TP_CALLBACK_ENVIRON_V3`) 72; both share the fields up to `FinalizationCallback`.
+fn cancel_and_wait_timer(timer: &Arc<Timer>) {
+    let pool = pool();
+    let target = Arc::as_ptr(timer) as usize;
+    loop {
+        // Same discipline as `cancel_and_wait`: the queue is held across the decision so a
+        // scheduler enqueue racing this wait is either removed here or lands after the wait.
+        let mut queue = lock(&pool.queue);
+        let before = queue.jobs.len();
+        queue.jobs.retain(|job| match job {
+            Job::Timer(queued) => Arc::as_ptr(queued) as usize != target,
+            Job::Work(_) => true,
+        });
+        let removed = before - queue.jobs.len();
+        let mut state = lock(&timer.state);
+        if removed > 0 {
+            state.queued -= removed;
+            timer.wake.notify_all();
+        }
+        if state.associated == 0 && state.queued == 0 {
+            return;
+        }
+        drop(queue);
+        while state.associated > 0 && state.queued == 0 {
+            state = timer.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(state);
+    }
+}
+
+// Windows x64 `TP_CALLBACK_ENVIRON` fields. A version 1 or 2 environment is 64 bytes (with
+// `u.Flags` at 56), a version 3 one (`TP_CALLBACK_ENVIRON_V3`) 72 (adding CallbackPriority and
+// Size); all versions share the fields up to `FinalizationCallback`.
 const ENV_VERSION: usize = 0;
 const ENV_POOL: usize = 8;
 const ENV_CLEANUP_GROUP: usize = 16;
@@ -356,10 +564,13 @@ unsafe fn refused_environment(pcbe: *const c_void) -> Option<&'static str> {
             return Some(name);
         }
     }
+    // `u.Flags` is at offset 56 in every supported version (V1 and V2 are 64 bytes, V3 adds
+    // CallbackPriority and Size after it), so a V1/V2 environment with non-zero flags must be
+    // refused rather than silently ignored.
+    if bytes.add(ENV_FLAGS).cast::<u32>().read_unaligned() != 0 {
+        return Some("Flags");
+    }
     if version == 3 {
-        if bytes.add(ENV_FLAGS).cast::<u32>().read_unaligned() != 0 {
-            return Some("Flags");
-        }
         // `TP_CALLBACK_PRIORITY` is HIGH = 0, NORMAL = 1, LOW = 2, and the SDK's inline
         // `InitializeThreadpoolEnvironment` sets NORMAL (1). The single FIFO queue matches
         // NORMAL, so an untouched default environment is accepted; HIGH or LOW ask for an
@@ -369,6 +580,361 @@ unsafe fn refused_environment(pcbe: *const c_void) -> Option<&'static str> {
         }
     }
     None
+}
+
+// ---- timer scheduler ---------------------------------------------------------------
+
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+struct Scheduled {
+    due: Instant,
+    seq: u64,
+    generation: u64,
+    timer: Weak<Timer>,
+}
+
+impl PartialEq for Scheduled {
+    fn eq(&self, other: &Self) -> bool {
+        self.due == other.due && self.seq == other.seq
+    }
+}
+
+impl Eq for Scheduled {}
+
+impl Ord for Scheduled {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.due
+            .cmp(&other.due)
+            .then_with(|| self.seq.cmp(&other.seq))
+    }
+}
+
+impl PartialOrd for Scheduled {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+struct Scheduler {
+    heap: BinaryHeap<Reverse<Scheduled>>,
+    seq: u64,
+}
+
+static TIMER_SCHEDULER: OnceLock<(Mutex<Scheduler>, Condvar)> = OnceLock::new();
+/// Whether the scheduler thread has really been started; a failed spawn is not latched.
+static SCHEDULER_STARTED: Mutex<bool> = Mutex::new(false);
+/// Test-only one-shot switch that makes `ensure_scheduler` report a spawn failure.
+#[cfg(test)]
+static FAIL_SCHEDULER_START_ONCE: AtomicBool = AtomicBool::new(false);
+
+fn timer_scheduler() -> &'static (Mutex<Scheduler>, Condvar) {
+    TIMER_SCHEDULER.get_or_init(|| {
+        (
+            Mutex::new(Scheduler {
+                heap: BinaryHeap::new(),
+                seq: 0,
+            }),
+            Condvar::new(),
+        )
+    })
+}
+
+/// Claims `started` only if `spawn` really succeeded, so a transient spawn failure is retried by
+/// the next call (`ensure_started`'s rule for the pool, applied to the scheduler thread).
+fn try_start(started: &mut bool, mut spawn: impl FnMut() -> bool) -> bool {
+    if *started {
+        return true;
+    }
+    if spawn() {
+        *started = true;
+    }
+    *started
+}
+
+/// Spawns the scheduler thread if it is not running. Returns false when the OS refused the
+/// thread: the caller must not leave a timer marked pending, and a later call retries.
+fn ensure_scheduler() -> bool {
+    #[cfg(test)]
+    if FAIL_SCHEDULER_START_ONCE.swap(false, SeqCst) {
+        return false;
+    }
+    let mut started = lock(&SCHEDULER_STARTED);
+    let ok = try_start(&mut started, || {
+        std::thread::Builder::new()
+            .name("n64-tp-timer".to_string())
+            .spawn(scheduler_loop)
+            .is_ok()
+    });
+    if !ok {
+        log_once(
+            "timer-scheduler-spawn",
+            "threadpool: could not start the timer scheduler thread",
+        );
+    }
+    ok
+}
+
+/// Drops this timer's heap entries strictly older than `generation`, while holding the scheduler
+/// mutex. Pruning is deliberately one-directional: an operation preempted between committing its
+/// generation and reaching the heap must never delete the entry a newer generation already
+/// pushed. (A bidirectional "keep only my generation" retain let the older, resumed push erase
+/// the newer entry, leaving the heap holding only a superseded entry while `schedule.generation`
+/// named the newer one: the timer was silently lost and never fired again.)
+fn prune_timer_entries(state: &mut Scheduler, timer: &Arc<Timer>, generation: u64) {
+    let target = Arc::as_ptr(timer) as usize;
+    state.heap.retain(|Reverse(entry)| {
+        !(entry.timer.as_ptr() as usize == target && entry.generation < generation)
+    });
+}
+
+/// Drops this timer's heap entries older than `generation` under the scheduler mutex.
+fn prune_scheduler_entries(timer: &Arc<Timer>, generation: u64) {
+    let (mutex, _) = timer_scheduler();
+    let mut state = lock(mutex);
+    prune_timer_entries(&mut state, timer, generation);
+}
+
+/// Adds an entry for `timer`'s generation, first pruning only entries older than that generation
+/// so replacement cannot grow the heap without bound and a resumed older call cannot erase a
+/// newer entry. The generation is re-checked under the scheduler mutex (lock order: scheduler
+/// mutex then `timer.schedule`), so a superseded call does not push its stale entry at all.
+/// Returns false only if the scheduler thread could not be started (nothing was pushed; the
+/// caller leaves `pending` false).
+fn schedule_entry(timer: &Arc<Timer>, due: Instant, generation: u64) -> bool {
+    if !ensure_scheduler() {
+        return false;
+    }
+    let (mutex, ready) = timer_scheduler();
+    let mut state = lock(mutex);
+    {
+        let sched = lock(&timer.schedule);
+        if sched.closed || !sched.pending || sched.generation != generation {
+            // A superseded (or cancelled/closed) call must not touch the heap at all:
+            // pruning before this check let a stale call with a larger number delete the
+            // current generation's entry, then return without pushing its own.
+            return true;
+        }
+    }
+    prune_timer_entries(&mut state, timer, generation);
+    state.seq += 1;
+    let seq = state.seq;
+    state.heap.push(Reverse(Scheduled {
+        due,
+        seq,
+        generation,
+        timer: Arc::downgrade(timer),
+    }));
+    ready.notify_all();
+    true
+}
+
+fn scheduler_loop() {
+    loop {
+        let panicked =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(scheduler_next)).is_err();
+        if panicked {
+            log_once(
+                "timer-scheduler-panicked",
+                "threadpool: the timer scheduler panicked; the loop restarted, though a timer being fired at that moment may have missed that firing",
+            );
+        }
+    }
+}
+
+/// One iteration of the scheduler thread: waits for the earliest due timer, pops it and fires it.
+/// Kept separate so `scheduler_loop` can catch a host panic around each iteration.
+fn scheduler_next() {
+    let (mutex, ready) = timer_scheduler();
+    let entry = {
+        let mut state = lock(mutex);
+        loop {
+            let now = Instant::now();
+            if let Some(Reverse(next)) = state.heap.peek() {
+                if next.timer.strong_count() == 0 {
+                    // The timer was dropped without Close; reclaim its entry now.
+                    state.heap.pop();
+                    continue;
+                }
+                if next.due <= now {
+                    let Reverse(entry) = state.heap.pop().expect("peeked heap entry vanished");
+                    break entry;
+                }
+                let wait = next.due.saturating_duration_since(now);
+                state = ready
+                    .wait_timeout(state, wait)
+                    .map(|(guard, _)| guard)
+                    .unwrap_or_else(|e| e.into_inner().0);
+                continue;
+            }
+            state = ready.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    };
+    fire_scheduled(entry);
+}
+
+fn fire_scheduled(entry: Scheduled) {
+    let Some(timer) = entry.timer.upgrade() else {
+        return;
+    };
+    let pool = pool();
+    let mut queue = lock(&pool.queue);
+    let next = {
+        // Lock order `pool.queue` -> timer.schedule -> timer.state.
+        let mut sched = lock(&timer.schedule);
+        if sched.generation != entry.generation || !sched.set || !sched.pending {
+            return;
+        }
+        sched.pending = false;
+        let period_ms = sched.period_ms;
+        let mut next = None;
+        if period_ms > 0 {
+            let now = Instant::now();
+            let period = Duration::from_millis(period_ms as u64);
+            let mut next_due = entry.due.checked_add(period).unwrap_or(now);
+            if next_due <= now {
+                next_due = now.checked_add(period).unwrap_or(next_due);
+            }
+            let generation = NEXT_GENERATION.fetch_add(1, SeqCst);
+            sched.pending = true;
+            sched.generation = generation;
+            next = Some((next_due, generation));
+        }
+        drop(sched);
+        let mut counts = lock(&timer.state);
+        counts.queued += 1;
+        timer.wake.notify_all();
+        drop(counts);
+        next
+    };
+    queue.jobs.push_back(Job::Timer(timer.clone()));
+    if !queue.started || queue.workers == 0 {
+        ensure_started(&mut queue, pool.max.load(SeqCst), spawn_worker);
+    } else {
+        let max = pool.max.load(SeqCst);
+        if queue.busy >= queue.workers && queue.workers < max {
+            spawn_worker(&mut queue);
+        }
+    }
+    drop(queue);
+    pool.ready.notify_one();
+    if let Some((due, generation)) = next {
+        if !schedule_entry(&timer, due, generation) {
+            let mut sched = lock(&timer.schedule);
+            if sched.generation == generation {
+                sched.pending = false;
+            }
+        }
+    }
+}
+
+fn duration_from_ticks(ticks: u128) -> Duration {
+    let secs = ticks / 10_000_000;
+    let nanos = ((ticks % 10_000_000) as u32) * 100;
+    Duration::new(secs.min(u64::MAX as u128) as u64, nanos)
+}
+
+/// Converts a `FILETIME` due-time value (100 ns units) to a monotonic deadline.
+/// Negative is relative to now; zero or positive is an absolute time since 1601 (UTC).
+fn deadline_from_filetime(value: i64, now: Instant) -> Instant {
+    const FAR: Duration = Duration::from_secs(365 * 86_400);
+    // Clamp a deadline that would overflow `Instant`: try the requested wait, then one year,
+    // then `now`. Every add is checked, so the fallback cannot panic either.
+    fn clamped(now: Instant, wait: Duration) -> Instant {
+        now.checked_add(wait)
+            .or_else(|| now.checked_add(FAR))
+            .unwrap_or(now)
+    }
+    if value == 0 {
+        return now;
+    }
+    if value < 0 {
+        let wait = duration_from_ticks((value as i128).unsigned_abs());
+        return clamped(now, wait);
+    }
+    let now_unix_ticks = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(elapsed) => (elapsed.as_nanos() / 100) as i128,
+        Err(_) => 0,
+    };
+    let now_filetime = 116_444_736_000_000_000i128 + now_unix_ticks;
+    let due = value as i128;
+    if due <= now_filetime {
+        return now;
+    }
+    let wait = duration_from_ticks((due - now_filetime) as u128);
+    clamped(now, wait)
+}
+
+/// Reads `pftDueTime`; `None` for a NULL pointer (cancel).
+///
+/// # Safety
+/// `pft_due_time` must be NULL or point to a readable 8-byte `FILETIME`.
+unsafe fn due_time_value(pft_due_time: *const c_void) -> Option<i64> {
+    if pft_due_time.is_null() {
+        None
+    } else {
+        Some(pft_due_time.cast::<i64>().read_unaligned())
+    }
+}
+
+/// Applies one `SetThreadpoolTimer*` call; returns whether the timer's previous state was
+/// "set" and no callback was queued or running (`SetThreadpoolTimerEx`'s return value, matching
+/// MSDN's remark and Wine's `tp_set_timer`, which returns its `timer_set` flag and keeps it true
+/// after a one-shot fires).
+fn set_timer(timer: &Arc<Timer>, pft_due_time: *const c_void, ms_period: u32) -> bool {
+    let due = unsafe { due_time_value(pft_due_time) }
+        .map(|value| deadline_from_filetime(value, Instant::now()));
+    let pool = pool();
+    let queue = lock(&pool.queue);
+    let (was_set, schedule, generation) = {
+        // Lock order `pool.queue` -> `schedule` -> `state`, as in `fire_scheduled` and the
+        // worker: holding `pool.queue` makes the "callback about to commence" observation
+        // atomic against a dequeue or a firing.
+        let mut sched = lock(&timer.schedule);
+        if sched.closed {
+            return false;
+        }
+        // The generation is taken while `timer.schedule` is held, as `fire_scheduled` and
+        // `CloseThreadpoolTimer` do, so generation-number order equals commit order. Taking
+        // it before the lock let a call that committed last carry a lower number than one
+        // that committed earlier, so its prune/check compared against the wrong current.
+        let generation = NEXT_GENERATION.fetch_add(1, SeqCst);
+        let busy = {
+            let state = lock(&timer.state);
+            state.queued > 0 || state.associated > 0
+        };
+        let was_set = sched.set && !busy;
+        sched.generation = generation;
+        sched.pending = false;
+        sched.period_ms = ms_period;
+        match due {
+            Some(deadline) => {
+                sched.set = true;
+                sched.pending = true;
+                (was_set, Some((deadline, generation)), generation)
+            }
+            None => {
+                sched.set = false;
+                (was_set, None, generation)
+            }
+        }
+    };
+    drop(queue);
+    if let Some((deadline, generation)) = schedule {
+        if !schedule_entry(timer, deadline, generation) {
+            // The scheduler thread could not be started: do not leave the timer claiming a
+            // live schedule. The next SetThreadpoolTimer* retries the spawn.
+            let mut sched = lock(&timer.schedule);
+            if sched.generation == generation {
+                sched.pending = false;
+            }
+        }
+    } else {
+        // Cancelled: drop this timer's entries older than this call's generation now instead of
+        // at their old due time. Entries carrying a newer generation belong to a later set and
+        // are left alone.
+        prune_scheduler_entries(timer, generation);
+    }
+    was_set
 }
 
 win32! {
@@ -430,7 +996,7 @@ win32! {
             counters.queued += 1;
             work.wake.notify_all();
         }
-        state.jobs.push_back(work);
+        state.jobs.push_back(Job::Work(work));
         // Only claim to be started once a worker exists, and retry a pool that has none: a
         // failed spawn must not turn this into an unbounded queue with no consumers.
         if !state.started || state.workers == 0 {
@@ -528,9 +1094,7 @@ win32! {
         if !instance.associated.swap(false, SeqCst) {
             return;
         }
-        let mut state = lock(&instance.work.state);
-        state.associated -= 1;
-        instance.work.wake.notify_all();
+        instance.owner.decrement();
     }
     Native fn InitializeThreadpoolEnvironment(pcbe: *mut c_void) {
         if pcbe.is_null() {
@@ -561,6 +1125,118 @@ win32! {
         }
         unsafe {
             pcbe.cast::<u8>().cast::<u32>().write_unaligned(0);
+        }
+    }
+    Native fn CreateThreadpoolTimer(pfnti: *const c_void, context: *mut c_void, pcbe: *const c_void) -> *mut c_void {
+        if pfnti.is_null() {
+            log_once("timer-null-callback", "threadpool: CreateThreadpoolTimer refused a NULL callback");
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return std::ptr::null_mut();
+        }
+        // SAFETY: the environment is the caller's `TP_CALLBACK_ENVIRON`, checked as for work
+        // objects: only NULL or the all-default `InitializeThreadpoolEnvironment` is accepted.
+        if let Some(field) = unsafe { refused_environment(pcbe) } {
+            let text = format!(
+                "threadpool: CreateThreadpoolTimer refused the callback environment field \
+                 {field}: only NULL or InitializeThreadpoolEnvironment's default is implemented"
+            );
+            let key = match field {
+                "Pool" => "timer-env-pool",
+                "CleanupGroup" => "timer-env-group",
+                "CleanupGroupCancelCallback" => "timer-env-cancel",
+                "RaceDll" => "timer-env-racedll",
+                "ActivationContext" => "timer-env-activation",
+                "FinalizationCallback" => "timer-env-finalization",
+                "Flags" => "timer-env-flags",
+                "CallbackPriority" => "timer-env-priority",
+                _ => "timer-env-version",
+            };
+            log_once(key, &text);
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return std::ptr::null_mut();
+        }
+        let timer = Arc::new(Timer {
+            // SAFETY: a guest callback address, called with the documented timer signature.
+            callback: unsafe { std::mem::transmute::<*const c_void, WorkCallback>(pfnti) },
+            context: context as usize,
+            state: Mutex::new(WorkState::default()),
+            wake: Condvar::new(),
+            schedule: Mutex::new(TimerSchedule::new()),
+        });
+        let handle = Arc::as_ptr(&timer) as *mut c_void;
+        lock(timers()).insert(handle as usize, timer);
+        #[cfg(test)]
+        LIVE_TIMERS.fetch_add(1, SeqCst);
+        handle
+    }
+    Native fn SetThreadpoolTimer(pti: *mut c_void, pft_due_time: *const c_void, ms_period: u32, _ms_window_length: u32) {
+        let Some(timer) = lookup_timer(pti) else {
+            log_once("timer-set-refused", "threadpool: SetThreadpoolTimer refused a closed or unknown timer object");
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return;
+        };
+        set_timer(&timer, pft_due_time, ms_period);
+    }
+    Native fn SetThreadpoolTimerEx(pti: *mut c_void, pft_due_time: *const c_void, ms_period: u32, _ms_window_length: u32) -> i32 {
+        // A handle closed concurrently with this call is caller misuse: the lookup fails and
+        // this returns FALSE (with ERROR_INVALID_PARAMETER); a closed timer is never re-armed.
+        let Some(timer) = lookup_timer(pti) else {
+            log_once("timer-setex-refused", "threadpool: SetThreadpoolTimerEx refused a closed or unknown timer object");
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        set_timer(&timer, pft_due_time, ms_period) as i32
+    }
+    Native fn IsThreadpoolTimerSet(pti: *mut c_void) -> i32 {
+        let Some(timer) = lookup_timer(pti) else {
+            log_once("timer-is-set-refused", "threadpool: IsThreadpoolTimerSet refused a closed or unknown timer object");
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let set = lock(&timer.schedule).set;
+        set as i32
+    }
+    Native fn WaitForThreadpoolTimerCallbacks(pti: *mut c_void, cancel: i32) {
+        let Some(timer) = lookup_timer(pti) else {
+            log_once("timer-wait-refused", "threadpool: WaitForThreadpoolTimerCallbacks refused a closed or unknown timer object");
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return;
+        };
+        if cancel != 0 {
+            cancel_and_wait_timer(&timer);
+            return;
+        }
+        let mut state = lock(&timer.state);
+        while state.associated > 0 || state.queued > 0 {
+            state = timer.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    Native fn CloseThreadpoolTimer(pti: *mut c_void) {
+        // Drop the `timers()` guard before pruning: the scheduler mutex is never taken while
+        // `timers()` is held.
+        let removed = lock(timers()).remove(&(pti as usize));
+        match removed {
+            Some(timer) => {
+                // Stop any pending schedule or future periodic firing; already queued and
+                // running callbacks still hold their own reference and finish.
+                let mut sched = lock(&timer.schedule);
+                sched.set = false;
+                sched.pending = false;
+                sched.closed = true;
+                let generation = NEXT_GENERATION.fetch_add(1, SeqCst);
+                sched.generation = generation;
+                drop(sched);
+                // Drop this timer's entries older than the closing generation now rather than
+                // at their old due time. An entry with a newer generation cannot belong to a
+                // closed timer (a set that already resolved the Arc sees `closed` and refuses),
+                // so this removes everything this timer had pending.
+                prune_scheduler_entries(&timer, generation);
+                drop(timer);
+            }
+            None => {
+                log_once("timer-close-refused", "threadpool: CloseThreadpoolTimer refused a closed or unknown timer object");
+                set_last_error(ERROR_INVALID_PARAMETER);
+            }
         }
     }
 }
@@ -753,6 +1429,63 @@ fn wait_live(n: usize) {
 }
 
 #[cfg(test)]
+fn live_timers() -> usize {
+    LIVE_TIMERS.load(SeqCst)
+}
+
+/// Current number of entries in the scheduler heap (test-only observation for pruning checks).
+#[cfg(test)]
+fn scheduler_heap_len() -> usize {
+    lock(&timer_scheduler().0).heap.len()
+}
+
+#[cfg(test)]
+fn timer_is_live(handle: *mut c_void) -> bool {
+    !handle.is_null() && lock(timers()).contains_key(&(handle as usize))
+}
+
+/// Waits until `n` timer objects are alive (their last callback has returned).
+#[cfg(test)]
+fn wait_live_timers(n: usize) {
+    let mut dropped = lock(&TIMER_DROPPED.0);
+    while LIVE_TIMERS.load(SeqCst) != n {
+        let (guard, timed_out) = TIMER_DROPPED
+            .1
+            .wait_timeout(dropped, std::time::Duration::from_secs(20))
+            .unwrap_or_else(|e| e.into_inner());
+        dropped = guard;
+        assert!(
+            !timed_out.timed_out(),
+            "{} timer objects still alive, wanted {}",
+            LIVE_TIMERS.load(SeqCst),
+            n
+        );
+    }
+}
+
+/// Waits until a timer has at least `expected` callbacks queued and not yet started.
+#[cfg(test)]
+fn wait_timer_queued_at_least(
+    handle: *mut c_void,
+    expected: usize,
+    budget: std::time::Duration,
+) -> bool {
+    let timer = lookup_timer(handle).expect("timer object not live");
+    let mut state = lock(&timer.state);
+    while state.queued < expected {
+        let (guard, timed_out) = timer
+            .wake
+            .wait_timeout(state, budget)
+            .unwrap_or_else(|e| e.into_inner());
+        state = guard;
+        if timed_out.timed_out() {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::api_ms_win_core_errorhandling::GetLastError;
@@ -859,6 +1592,8 @@ mod tests {
         gate: Gate,
         instances: Mutex<Vec<usize>>,
         threads: Mutex<Vec<u32>>,
+        /// Wall-clock instant each callback entered, in entry order.
+        times: Mutex<Vec<Instant>>,
         work: AtomicUsize,
         /// `(CallbackMayRunLong result, last error)` pairs, in callback order.
         results: Mutex<Vec<(i32, u32)>>,
@@ -883,6 +1618,7 @@ mod tests {
                 },
                 instances: Mutex::new(Vec::new()),
                 threads: Mutex::new(Vec::new()),
+                times: Mutex::new(Vec::new()),
                 work: AtomicUsize::new(0),
                 results: Mutex::new(Vec::new()),
                 nested: AtomicUsize::new(0),
@@ -893,6 +1629,7 @@ mod tests {
         fn entered(&self, instance: *mut c_void, work: *mut c_void) {
             self.instances.lock().unwrap().push(instance as usize);
             self.threads.lock().unwrap().push(tid());
+            self.times.lock().unwrap().push(Instant::now());
             self.work.store(work as usize, SeqCst);
             *lock(&self.entered) += 1;
             self.arrived.notify_all();
@@ -987,6 +1724,62 @@ mod tests {
 
     fn close(work: *mut c_void) {
         unsafe { CloseThreadpoolWork(work) }
+    }
+
+    fn create_timer(callback: WorkCallback, ctx: &Arc<Ctx>) -> *mut c_void {
+        let timer = unsafe {
+            CreateThreadpoolTimer(
+                callback as *const () as *const c_void,
+                context(ctx),
+                std::ptr::null(),
+            )
+        };
+        assert!(
+            !timer.is_null(),
+            "CreateThreadpoolTimer failed, error {}",
+            last_error()
+        );
+        timer
+    }
+
+    fn set_timer_ptr(timer: *mut c_void, due: *const i64, period: u32, window: u32) {
+        unsafe { SetThreadpoolTimer(timer, due.cast(), period, window) }
+    }
+
+    /// Relative due time in milliseconds (the FILETIME signed negative convention).
+    fn relative_ms(ms: i64) -> i64 {
+        -(ms * 10_000)
+    }
+
+    /// Absolute FILETIME `ms` milliseconds from now (the 1601 epoch).
+    fn absolute_in_ms(ms: i64) -> i64 {
+        let since_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as i128;
+        let ticks = 116_444_736_000_000_000i128 + since_unix / 100 + (ms as i128) * 10_000;
+        ticks as i64
+    }
+
+    fn set_timer_rel(timer: *mut c_void, ms: i64, period: u32) {
+        let due = relative_ms(ms);
+        set_timer_ptr(timer, &due, period, 0);
+    }
+
+    fn cancel_timer(timer: *mut c_void) {
+        set_timer_ptr(timer, std::ptr::null(), 0, 0);
+    }
+
+    fn wait_timer(timer: *mut c_void, cancel: i32) {
+        unsafe { WaitForThreadpoolTimerCallbacks(timer, cancel) }
+    }
+
+    fn timer_is_set(timer: *mut c_void) -> bool {
+        unsafe { IsThreadpoolTimerSet(timer) != 0 }
+    }
+
+    fn close_timer(timer: *mut c_void) {
+        unsafe { CloseThreadpoolTimer(timer) }
     }
 
     extern "win64-unwind" fn plain(instance: *mut c_void, context: *mut c_void, work: *mut c_void) {
@@ -1117,6 +1910,12 @@ mod tests {
             "DisassociateCurrentThreadFromCallback",
             "InitializeThreadpoolEnvironment",
             "DestroyThreadpoolEnvironment",
+            "CreateThreadpoolTimer",
+            "SetThreadpoolTimer",
+            "SetThreadpoolTimerEx",
+            "IsThreadpoolTimerSet",
+            "WaitForThreadpoolTimerCallbacks",
+            "CloseThreadpoolTimer",
         ] {
             for module in ["api-ms-win-core-threadpool-l1-2-0.dll", "KERNEL32.dll"] {
                 let export = crate::lookup(module, name)
@@ -1129,6 +1928,7 @@ mod tests {
         // so every export is called here and has to do something observable.
         let _serial = serial();
         let base = live_works();
+        let base_timers = live_timers();
 
         // Initialize writes the version-3 header, Destroy zeroes it.
         let mut env = [0xffu8; 72];
@@ -1185,7 +1985,39 @@ mod tests {
         holder.gate.release();
         holder.wait_finished(1);
         close(holder_work);
+
+        // Timer exports: create registers, set arms, the callback runs, wait returns after
+        // it, IsThreadpoolTimerSet reports the set, Close removes the handle.
+        let timer_ctx = Ctx::new(false);
+        let timer = create_timer(plain, &timer_ctx);
+        assert!(
+            timer_is_live(timer),
+            "CreateThreadpoolTimer registered nothing"
+        );
+        assert!(!timer_is_set(timer), "a fresh timer is already set");
+        let due = absolute_in_ms(1);
+        let replaced = unsafe { SetThreadpoolTimerEx(timer, (&due as *const i64).cast(), 0, 0) };
+        assert_eq!(replaced, 0, "SetThreadpoolTimerEx on a fresh timer");
+        assert!(
+            timer_is_set(timer),
+            "SetThreadpoolTimerEx did not set the timer"
+        );
+        timer_ctx.wait_finished(1);
+        wait_timer(timer, 0);
+        assert_eq!(*lock(&timer_ctx.finished), 1, "a timer callback never ran");
+        assert_ne!(
+            lock(&timer_ctx.threads)[0],
+            tid(),
+            "the timer callback ran on the caller's thread"
+        );
+        close_timer(timer);
+        assert!(
+            !timer_is_live(timer),
+            "CloseThreadpoolTimer left the handle"
+        );
+
         wait_live(base);
+        wait_live_timers(base_timers);
     }
 
     #[test]
@@ -1808,6 +2640,52 @@ mod tests {
         wait_live(base);
     }
 
+    /// `u.Flags` sits at offset 56 in V1 and V2 as well as V3, so a non-zero flags value must
+    /// be refused for every supported version; `CallbackPriority` exists only in V3.
+    #[test]
+    fn environment_flags_are_checked_for_v1_v2_and_v3() {
+        unsafe {
+            for version in [1u32, 2, 3] {
+                let mut env = [0u8; 72];
+                env[0..4].copy_from_slice(&version.to_ne_bytes());
+                if version == 3 {
+                    env[60..64].copy_from_slice(&1i32.to_ne_bytes()); // NORMAL
+                }
+                assert_eq!(
+                    refused_environment(env.as_ptr().cast()),
+                    None,
+                    "default V{version} environment must be accepted"
+                );
+                env[56..60].copy_from_slice(&1u32.to_ne_bytes());
+                assert_eq!(
+                    refused_environment(env.as_ptr().cast()),
+                    Some("Flags"),
+                    "V{version} environment flags must be refused"
+                );
+            }
+            // Offset 60 is padding in V1/V2; a zero-filled V1/V2 environment with those bytes
+            // set to HIGH (0) is still the default.
+            for version in [1u32, 2] {
+                let mut env = [0u8; 72];
+                env[0..4].copy_from_slice(&version.to_ne_bytes());
+                env[60..64].copy_from_slice(&0i32.to_ne_bytes());
+                assert_eq!(
+                    refused_environment(env.as_ptr().cast()),
+                    None,
+                    "V{version} must not read CallbackPriority"
+                );
+            }
+            let mut env = [0u8; 72];
+            env[0..4].copy_from_slice(&3u32.to_ne_bytes());
+            env[60..64].copy_from_slice(&0i32.to_ne_bytes()); // HIGH
+            assert_eq!(
+                refused_environment(env.as_ptr().cast()),
+                Some("CallbackPriority"),
+                "V3 priority must still be checked"
+            );
+        }
+    }
+
     #[test]
     fn default_environment_is_accepted() {
         let _serial = serial();
@@ -2113,5 +2991,951 @@ mod tests {
 
         close(work);
         wait_live(base);
+    }
+
+    #[test]
+    fn timer_one_shot_fires_once_on_a_pool_worker() {
+        let _serial = serial();
+        let base_works = live_works();
+        let base_timers = live_timers();
+        warm_pool();
+        let ctx = Ctx::new(false);
+        let timer = create_timer(plain, &ctx);
+        assert!(
+            timer_is_live(timer),
+            "CreateThreadpoolTimer registered nothing"
+        );
+        assert!(!timer_is_set(timer), "a fresh timer is already set");
+
+        let armed_at = Instant::now();
+        set_timer_rel(timer, 80, 0);
+        assert!(timer_is_set(timer), "a set timer is not reported as set");
+
+        ctx.wait_finished(1);
+        let elapsed = armed_at.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(60),
+            "a one-shot timer due in 80 ms fired after only {elapsed:?}"
+        );
+        wait_timer(timer, 0);
+        assert_eq!(
+            *lock(&ctx.finished),
+            1,
+            "a one-shot timer fired more than once"
+        );
+        assert_eq!(
+            ctx.work.load(SeqCst),
+            timer as usize,
+            "the callback got the wrong timer handle"
+        );
+        assert_ne!(
+            ctx.instances.lock().unwrap()[0],
+            0,
+            "the timer callback got no instance"
+        );
+        assert_ne!(
+            lock(&ctx.threads)[0],
+            tid(),
+            "the timer callback ran on the caller's thread"
+        );
+        // IsThreadpoolTimerSet follows the last set's non-NULL due time, even after firing.
+        assert!(timer_is_set(timer));
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            *lock(&ctx.finished),
+            1,
+            "a one-shot timer fired again after its due time"
+        );
+
+        cancel_timer(timer);
+        assert!(!timer_is_set(timer), "a cancelled timer still reports set");
+        wait_timer(timer, 1);
+        close_timer(timer);
+        assert!(
+            !timer_is_live(timer),
+            "CloseThreadpoolTimer left the handle"
+        );
+        wait_live(base_works);
+        wait_live_timers(base_timers);
+    }
+
+    #[test]
+    fn timer_periodic_fires_until_cancelled() {
+        let _serial = serial();
+        let base_works = live_works();
+        let base_timers = live_timers();
+        warm_pool();
+        let ctx = Ctx::new(false);
+        let timer = create_timer(plain, &ctx);
+        set_timer_rel(timer, 5, 15);
+        ctx.wait_finished(4);
+
+        cancel_timer(timer);
+        wait_timer(timer, 1);
+        let count = *lock(&ctx.finished);
+        assert!(count >= 4, "a periodic timer fired only {count} times");
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            *lock(&ctx.finished),
+            count,
+            "a periodic timer fired after being cancelled"
+        );
+
+        close_timer(timer);
+        wait_live(base_works);
+        wait_live_timers(base_timers);
+    }
+
+    #[test]
+    fn timer_wait_cancel_drops_queued_callbacks() {
+        let _serial = serial();
+        let base_works = live_works();
+        let base_timers = live_timers();
+        let workers = warm_pool();
+        // Cap the pool at its current size so every worker stays inside the blocker callback
+        // and the timer's firings queue instead of running.
+        let _cap = MaxGuard::new(workers);
+        let blocker_ctx = Ctx::new(true);
+        let _gate = GateRelease(&blocker_ctx);
+        let blocker = create(plain, &blocker_ctx);
+        for _ in 0..workers {
+            submit(blocker);
+        }
+        blocker_ctx.wait_entered(workers);
+
+        let timer_ctx = Ctx::new(false);
+        let timer = create_timer(plain, &timer_ctx);
+        set_timer_rel(timer, 0, 3);
+        assert!(
+            wait_timer_queued_at_least(timer, 2, Duration::from_secs(5)),
+            "the timer never queued a second callback while the pool was full"
+        );
+        cancel_timer(timer);
+        wait_timer(timer, 1);
+
+        let object = lookup_timer(timer).expect("the timer object went away");
+        assert_eq!(
+            lock(&object.state).queued,
+            0,
+            "WaitForThreadpoolTimerCallbacks(TRUE) left queued callbacks"
+        );
+        drop(object);
+
+        blocker_ctx.gate.release();
+        blocker_ctx.wait_finished(workers);
+        wait(blocker, 0);
+        close(blocker);
+        assert_eq!(
+            *lock(&timer_ctx.finished),
+            0,
+            "a queued timer callback ran after it was cancelled"
+        );
+
+        close_timer(timer);
+        wait_live(base_works);
+        wait_live_timers(base_timers);
+    }
+
+    #[test]
+    fn timer_set_ex_reports_replacing_a_pending_timer() {
+        let _serial = serial();
+        let base_works = live_works();
+        let base_timers = live_timers();
+        warm_pool();
+        let ctx = Ctx::new(false);
+        let timer = create_timer(plain, &ctx);
+
+        let due = relative_ms(1000);
+        assert_eq!(
+            unsafe { SetThreadpoolTimerEx(timer, (&due as *const i64).cast(), 0, 0) },
+            0,
+            "the first set of a fresh timer is not a replacement"
+        );
+        assert!(timer_is_set(timer));
+        let due2 = relative_ms(1500);
+        assert_eq!(
+            unsafe { SetThreadpoolTimerEx(timer, (&due2 as *const i64).cast(), 0, 0) },
+            1,
+            "replacing a pending timer must return TRUE"
+        );
+        assert_eq!(
+            unsafe { SetThreadpoolTimerEx(timer, std::ptr::null(), 0, 0) },
+            1,
+            "cancelling a pending timer must return TRUE"
+        );
+        assert!(!timer_is_set(timer));
+        assert_eq!(
+            unsafe { SetThreadpoolTimerEx(timer, std::ptr::null(), 0, 0) },
+            0,
+            "cancelling an unset timer must return FALSE"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            *lock(&ctx.finished),
+            0,
+            "a cancelled pending timer fired anyway"
+        );
+
+        // After a one-shot has fired, its previous state was "set" and no callback is queued or
+        // running, so MSDN's remark says the function returns TRUE (Wine's tp_set_timer also
+        // returns its timer_set flag, which stays TRUE after firing).
+        set_timer_rel(timer, 2, 0);
+        ctx.wait_finished(1);
+        wait_timer(timer, 0);
+        assert_eq!(
+            unsafe { SetThreadpoolTimerEx(timer, (&due as *const i64).cast(), 0, 0) },
+            1,
+            "a fired one-shot timer was previously set and quiet, so Ex must return TRUE"
+        );
+        assert_eq!(
+            unsafe { SetThreadpoolTimerEx(timer, std::ptr::null(), 0, 0) },
+            1,
+            "cancelling the new pending timer must return TRUE"
+        );
+        wait_timer(timer, 1);
+        close_timer(timer);
+        wait_live(base_works);
+        wait_live_timers(base_timers);
+    }
+
+    /// MSDN: if the timer's previous state was "set" and SetThreadpoolTimerEx returns FALSE, a
+    /// callback is in progress or about to commence. While the callback is held running here,
+    /// cancelling must return FALSE.
+    #[test]
+    fn timer_set_ex_returns_false_while_callback_is_running() {
+        let _serial = serial();
+        let base_works = live_works();
+        let base_timers = live_timers();
+        warm_pool();
+        let ctx = Ctx::new(true);
+        let _gate = GateRelease(&ctx);
+        let timer = create_timer(plain, &ctx);
+
+        set_timer_rel(timer, 1, 0);
+        ctx.wait_entered(1);
+        assert_eq!(
+            unsafe { SetThreadpoolTimerEx(timer, std::ptr::null(), 0, 0) },
+            0,
+            "a callback is running, so SetThreadpoolTimerEx must return FALSE"
+        );
+        assert!(
+            !timer_is_set(timer),
+            "the cancel did not clear the set flag"
+        );
+        ctx.gate.release();
+        ctx.wait_finished(1);
+        wait_timer(timer, 1);
+        close_timer(timer);
+        wait_live(base_works);
+        wait_live_timers(base_timers);
+    }
+
+    #[test]
+    fn timer_absolute_due_time_and_zero_due_time() {
+        let _serial = serial();
+        let base_works = live_works();
+        let base_timers = live_timers();
+        warm_pool();
+
+        let ctx = Ctx::new(false);
+        let timer = create_timer(plain, &ctx);
+        let due = absolute_in_ms(80);
+        let armed_at = Instant::now();
+        set_timer_ptr(timer, &due, 0, 0);
+        ctx.wait_finished(1);
+        let elapsed = armed_at.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(60),
+            "an absolute-due timer fired after only {elapsed:?}, before its time"
+        );
+        wait_timer(timer, 0);
+        close_timer(timer);
+
+        // FILETIME zero expires immediately.
+        let zero_ctx = Ctx::new(false);
+        let zero_timer = create_timer(plain, &zero_ctx);
+        let zero = 0i64;
+        set_timer_ptr(zero_timer, &zero, 0, 0);
+        zero_ctx.wait_finished(1);
+        wait_timer(zero_timer, 0);
+        assert_eq!(*lock(&zero_ctx.finished), 1);
+        close_timer(zero_timer);
+        wait_live(base_works);
+        wait_live_timers(base_timers);
+    }
+
+    #[test]
+    fn timer_callback_can_disassociate_itself() {
+        let _serial = serial();
+        let base_works = live_works();
+        let base_timers = live_timers();
+        warm_pool();
+        let ctx = Ctx::new(true);
+        let _gate = GateRelease(&ctx);
+        let timer = create_timer(disassociating, &ctx);
+
+        set_timer_rel(timer, 1, 0);
+        ctx.wait_entered(1);
+        let (tx, rx) = mpsc::channel();
+        let handle = timer as usize;
+        let waiter = std::thread::spawn(move || {
+            wait_timer(handle as *mut c_void, 0);
+            tx.send(()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(20)).is_ok(),
+            "a disassociated timer callback still held its waiter"
+        );
+        waiter.join().unwrap();
+        assert_eq!(
+            *lock(&ctx.finished),
+            0,
+            "the disassociated callback was already finished when the wait returned"
+        );
+        ctx.gate.release();
+        ctx.wait_finished(1);
+        close_timer(timer);
+        wait_live(base_works);
+        wait_live_timers(base_timers);
+    }
+
+    #[test]
+    fn timer_create_refuses_bad_arguments_and_errors_refuse_bad_handles() {
+        let _serial = serial();
+        let base_works = live_works();
+        let base_timers = live_timers();
+        let ctx = Ctx::new(false);
+        let callback = plain as *const () as *const c_void;
+        let context_ptr = context(&ctx);
+        let due = relative_ms(10);
+
+        unsafe {
+            assert!(
+                CreateThreadpoolTimer(std::ptr::null(), context_ptr, std::ptr::null()).is_null()
+            );
+            assert_eq!(last_error(), 87, "NULL callback");
+
+            let mut env = [0u8; 72];
+            assert!(CreateThreadpoolTimer(callback, context_ptr, env.as_ptr().cast()).is_null());
+            assert_eq!(last_error(), 87, "environment version 0");
+
+            env[0..4].copy_from_slice(&3u32.to_ne_bytes());
+            env[64..68].copy_from_slice(&72u32.to_ne_bytes());
+            env[8..16].copy_from_slice(&1usize.to_ne_bytes());
+            assert!(CreateThreadpoolTimer(callback, context_ptr, env.as_ptr().cast()).is_null());
+            assert_eq!(last_error(), 87, "environment naming a pool");
+
+            let mut env = [0u8; 72];
+            env[0..4].copy_from_slice(&3u32.to_ne_bytes());
+            env[64..68].copy_from_slice(&72u32.to_ne_bytes());
+            env[60..64].copy_from_slice(&0i32.to_ne_bytes()); // HIGH
+            assert!(CreateThreadpoolTimer(callback, context_ptr, env.as_ptr().cast()).is_null());
+            assert_eq!(last_error(), 87, "environment priority HIGH");
+
+            SetThreadpoolTimer(std::ptr::null_mut(), (&due as *const i64).cast(), 0, 0);
+            assert_eq!(last_error(), 87, "Set(NULL)");
+            assert_eq!(
+                SetThreadpoolTimerEx(std::ptr::null_mut(), (&due as *const i64).cast(), 0, 0),
+                0
+            );
+            assert_eq!(last_error(), 87, "SetEx(NULL)");
+            assert_eq!(IsThreadpoolTimerSet(std::ptr::null_mut()), 0);
+            assert_eq!(last_error(), 87, "IsSet(NULL)");
+            WaitForThreadpoolTimerCallbacks(std::ptr::null_mut(), 0);
+            assert_eq!(last_error(), 87, "Wait(NULL)");
+            WaitForThreadpoolTimerCallbacks(std::ptr::null_mut(), 1);
+            assert_eq!(last_error(), 87, "Wait(NULL, cancel)");
+            CloseThreadpoolTimer(std::ptr::null_mut());
+            assert_eq!(last_error(), 87, "Close(NULL)");
+        }
+
+        // The default environment is accepted for timers too.
+        let mut env = [0xffu8; 72];
+        unsafe { InitializeThreadpoolEnvironment(env.as_mut_ptr().cast()) };
+        let timer = unsafe { CreateThreadpoolTimer(callback, context_ptr, env.as_ptr().cast()) };
+        assert!(
+            !timer.is_null(),
+            "the default environment was refused for a timer, error {}",
+            last_error()
+        );
+        set_timer_rel(timer, 1, 0);
+        ctx.wait_finished(1);
+        wait_timer(timer, 0);
+        close_timer(timer);
+        unsafe { DestroyThreadpoolEnvironment(env.as_mut_ptr().cast()) };
+
+        // A closed handle is refused by every timer entry point; a second close too.
+        let closed = create_timer(plain, &ctx);
+        close_timer(closed);
+        assert!(!timer_is_live(closed));
+        unsafe {
+            SetThreadpoolTimer(closed, (&due as *const i64).cast(), 0, 0);
+            assert_eq!(last_error(), 87, "Set after Close");
+            assert_eq!(
+                SetThreadpoolTimerEx(closed, (&due as *const i64).cast(), 0, 0),
+                0
+            );
+            assert_eq!(last_error(), 87, "SetEx after Close");
+            assert_eq!(IsThreadpoolTimerSet(closed), 0);
+            assert_eq!(last_error(), 87, "IsSet after Close");
+            WaitForThreadpoolTimerCallbacks(closed, 0);
+            assert_eq!(last_error(), 87, "Wait after Close");
+            WaitForThreadpoolTimerCallbacks(closed, 1);
+            assert_eq!(last_error(), 87, "Wait(cancel) after Close");
+            CloseThreadpoolTimer(closed);
+            assert_eq!(last_error(), 87, "second Close");
+        }
+        assert_eq!(*lock(&ctx.finished), 1, "a closed timer ran a callback");
+        wait_live(base_works);
+        wait_live_timers(base_timers);
+    }
+
+    /// Two timers with different relative due times fire in due order. All but one pool worker
+    /// is held in a blocker callback so the single free worker drains the FIFO queue serially,
+    /// making the recorded entry order deterministic rather than a race between workers.
+    #[test]
+    fn timer_two_timers_fire_in_due_order() {
+        let _serial = serial();
+        let base_works = live_works();
+        let base_timers = live_timers();
+        let workers = warm_pool();
+        let _cap = MaxGuard::new(workers);
+
+        let blocker_ctx = Ctx::new(true);
+        let _gate = GateRelease(&blocker_ctx);
+        let blocker = create(plain, &blocker_ctx);
+        for _ in 0..workers.saturating_sub(1) {
+            submit(blocker);
+        }
+        if workers > 1 {
+            blocker_ctx.wait_entered(workers - 1);
+        }
+
+        let early_ctx = Ctx::new(false);
+        let late_ctx = Ctx::new(false);
+        let early = create_timer(plain, &early_ctx);
+        let late = create_timer(plain, &late_ctx);
+        let started = Instant::now();
+        // Arm the later timer first so the ordering is the heap's, not the call order's.
+        set_timer_rel(late, 700, 0);
+        set_timer_rel(early, 40, 0);
+
+        early_ctx.wait_finished(1);
+        late_ctx.wait_finished(1);
+        wait_timer(early, 0);
+        wait_timer(late, 0);
+        let early_at = lock(&early_ctx.times)[0];
+        let late_at = lock(&late_ctx.times)[0];
+        assert!(
+            early_at < late_at,
+            "the later-due timer fired before the earlier-due one ({:?} vs {:?} after start)",
+            early_at.duration_since(started),
+            late_at.duration_since(started)
+        );
+        assert_eq!(*lock(&early_ctx.finished), 1);
+        assert_eq!(*lock(&late_ctx.finished), 1);
+
+        blocker_ctx.gate.release();
+        blocker_ctx.wait_finished(workers - 1);
+        close(blocker);
+        close_timer(early);
+        close_timer(late);
+        wait_live(base_works);
+        wait_live_timers(base_timers);
+    }
+
+    /// Replacing a pending timer with a later due time must not fire at the old due time: set
+    /// due X, reset to Y > X, and assert the single fire happens at Y (measured from the reset).
+    #[test]
+    fn timer_replacing_pending_timer_does_not_fire_at_old_due() {
+        let _serial = serial();
+        let base_works = live_works();
+        let base_timers = live_timers();
+        warm_pool();
+        let ctx = Ctx::new(false);
+        let timer = create_timer(plain, &ctx);
+
+        set_timer_rel(timer, 60, 0);
+        let reset_at = Instant::now();
+        set_timer_rel(timer, 700, 0);
+
+        ctx.wait_finished(1);
+        let fired_after = lock(&ctx.times)[0].duration_since(reset_at);
+        assert!(
+            fired_after >= Duration::from_millis(500),
+            "the timer fired {fired_after:?} after being reset to 700 ms: it fired at the replaced due time"
+        );
+        wait_timer(timer, 0);
+        assert_eq!(
+            *lock(&ctx.finished),
+            1,
+            "a one-shot timer fired more than once"
+        );
+        close_timer(timer);
+        wait_live(base_works);
+        wait_live_timers(base_timers);
+    }
+
+    /// Replacement and close prune the timer's stale scheduler entries instead of leaving them
+    /// until their old due time (a 1 h timer refreshed every second would otherwise grow the
+    /// heap without bound and keep each dead timer allocation alive through its Weak entry).
+    #[test]
+    fn timer_replacement_and_close_prune_stale_scheduler_entries() {
+        let _serial = serial();
+        let base_works = live_works();
+        let base_timers = live_timers();
+        warm_pool();
+        let ctx = Ctx::new(false);
+        let base_heap = scheduler_heap_len();
+        let timer = create_timer(plain, &ctx);
+
+        set_timer_rel(timer, 3_600_000, 0);
+        let one_entry = scheduler_heap_len();
+        assert_eq!(
+            one_entry,
+            base_heap + 1,
+            "a set timer did not add exactly one heap entry"
+        );
+        for _ in 0..100 {
+            set_timer_rel(timer, 3_600_000, 0);
+        }
+        assert_eq!(
+            scheduler_heap_len(),
+            one_entry,
+            "replacing a timer 100 times accumulated stale heap entries"
+        );
+
+        cancel_timer(timer);
+        assert_eq!(
+            scheduler_heap_len(),
+            base_heap,
+            "cancelling a timer left its heap entry behind"
+        );
+        set_timer_rel(timer, 3_600_000, 0);
+        assert_eq!(scheduler_heap_len(), base_heap + 1);
+        close_timer(timer);
+        assert_eq!(
+            scheduler_heap_len(),
+            base_heap,
+            "CloseThreadpoolTimer left the timer's heap entry behind"
+        );
+        wait_live(base_works);
+        wait_live_timers(base_timers);
+    }
+
+    /// A host panic inside a timer callback must be caught and accounted for: the wait on the
+    /// timer returns, the worker is returned to the pool, and later timers still fire.
+    #[test]
+    fn timer_callback_panic_leaves_the_pool_usable() {
+        let _serial = serial();
+        let base_works = live_works();
+        let base_timers = live_timers();
+        let workers = warm_pool();
+        let ctx = Ctx::new(false);
+        let timer = create_timer(panicking, &ctx);
+
+        set_timer_rel(timer, 1, 0);
+        ctx.wait_entered(1);
+        wait_timer(timer, 0); // without the panic guard this wait never returns
+        assert_eq!(
+            *lock(&ctx.entered),
+            1,
+            "the panicking timer run never started"
+        );
+        assert_eq!(
+            worker_count(),
+            workers,
+            "the panicking timer callback cost the pool a worker"
+        );
+        close_timer(timer);
+
+        let later_ctx = Ctx::new(false);
+        let later = create_timer(plain, &later_ctx);
+        set_timer_rel(later, 1, 0);
+        later_ctx.wait_finished(1);
+        wait_timer(later, 0);
+        assert_eq!(*lock(&later_ctx.finished), 1);
+        close_timer(later);
+        wait_live(base_works);
+        wait_live_timers(base_timers);
+    }
+
+    /// Generations of the scheduler heap entries that belong to `timer`.
+    fn timer_heap_generations(timer: &Arc<Timer>) -> Vec<u64> {
+        let target = Arc::as_ptr(timer) as usize;
+        lock(&timer_scheduler().0)
+            .heap
+            .iter()
+            .filter(|Reverse(entry)| entry.timer.as_ptr() as usize == target)
+            .map(|Reverse(entry)| entry.generation)
+            .collect()
+    }
+
+    /// `try_start` must claim `started` only after `spawn` really succeeded, so a transient
+    /// spawn failure is retried on the next call and a real start is not re-spawned.
+    #[test]
+    fn try_start_retries_after_a_failed_spawn_and_does_not_respawn() {
+        let mut started = false;
+        assert!(!try_start(&mut started, || false));
+        assert!(!started, "a failed spawn latched started");
+        let mut attempts = 0;
+        assert!(try_start(&mut started, || {
+            attempts += 1;
+            true
+        }));
+        assert!(started);
+        assert_eq!(attempts, 1);
+        attempts = 0;
+        assert!(try_start(&mut started, || {
+            attempts += 1;
+            false
+        }));
+        assert_eq!(attempts, 0, "try_start spawned again after it had started");
+    }
+
+    /// Regression for the generation race in scheduler-heap pruning: a call preempted after
+    /// committing its generation but before pushing must never delete the entry a newer
+    /// generation already pushed. Calling `schedule_entry` with the stale generation after the
+    /// newer push reproduces that exact ordering; before the fix the retain dropped the newer
+    /// entry, the heap held only the superseded one, and the timer never fired.
+    #[test]
+    fn timer_older_schedule_entry_cannot_erase_a_newer_generation() {
+        let _serial = serial();
+        let base_works = live_works();
+        let base_timers = live_timers();
+        warm_pool();
+        let ctx = Ctx::new(false);
+        let timer = create_timer(plain, &ctx);
+        let timer_arc = lookup_timer(timer).expect("timer live");
+
+        // A commits GA and is preempted before pushing.
+        let ga = NEXT_GENERATION.fetch_add(1, SeqCst);
+        {
+            let mut sched = lock(&timer_arc.schedule);
+            sched.set = true;
+            sched.pending = true;
+            sched.generation = ga;
+        }
+        // B commits GB and pushes GB.
+        let gb = NEXT_GENERATION.fetch_add(1, SeqCst);
+        {
+            let mut sched = lock(&timer_arc.schedule);
+            sched.set = true;
+            sched.pending = true;
+            sched.generation = gb;
+        }
+        assert!(schedule_entry(
+            &timer_arc,
+            Instant::now() + Duration::from_millis(1),
+            gb
+        ));
+        // A resumes and reaches schedule_entry with its superseded generation.
+        assert!(schedule_entry(
+            &timer_arc,
+            Instant::now() + Duration::from_secs(3600),
+            ga
+        ));
+        assert_eq!(
+            timer_heap_generations(&timer_arc),
+            vec![gb],
+            "the superseded push changed the newer generation's heap entry"
+        );
+
+        // The timer must actually fire from GB.
+        ctx.wait_finished(1);
+        wait_timer(timer, 0);
+        assert_eq!(*lock(&ctx.finished), 1);
+        close_timer(timer);
+        drop(timer_arc);
+        wait_live(base_works);
+        wait_live_timers(base_timers);
+    }
+
+    /// Zephyr's r2 probe, driven deterministically. A `SetThreadpoolTimer*` that took its
+    /// generation before the schedule lock could commit a *lower* number than a call that
+    /// committed earlier, so the current generation was numerically smaller than a stale call's
+    /// number. Steps 3-4 of that interleaving: A's current generation has a heap entry, then B's
+    /// superseded `schedule_entry` (with the larger number) resumes. Before the fix it pruned
+    /// A's current entry and then failed its generation check without pushing its own, leaving
+    /// `set = true`, `pending = true` and an empty heap: the timer never fired.
+    #[test]
+    fn timer_stale_larger_schedule_entry_cannot_prune_current_entry() {
+        let _serial = serial();
+        let base_works = live_works();
+        let base_timers = live_timers();
+        warm_pool();
+        let ctx = Ctx::new(false);
+        let timer = create_timer(plain, &ctx);
+        let timer_arc = lookup_timer(timer).expect("timer live");
+
+        // A fetched ga before B fetched gb (gb > ga), but A committed last, so the current
+        // generation is the numerically smaller ga.
+        let ga = NEXT_GENERATION.fetch_add(1, SeqCst);
+        let gb = NEXT_GENERATION.fetch_add(1, SeqCst);
+        assert!(gb > ga);
+        {
+            let mut sched = lock(&timer_arc.schedule);
+            sched.set = true;
+            sched.pending = true;
+            sched.generation = ga;
+        }
+        assert!(schedule_entry(
+            &timer_arc,
+            Instant::now() + Duration::from_millis(1),
+            ga
+        ));
+        assert_eq!(timer_heap_generations(&timer_arc), vec![ga]);
+
+        // B resumes with its superseded, numerically larger generation.
+        assert!(schedule_entry(
+            &timer_arc,
+            Instant::now() + Duration::from_secs(3600),
+            gb
+        ));
+        assert_eq!(
+            timer_heap_generations(&timer_arc),
+            vec![ga],
+            "a superseded schedule_entry pruned the current generation's heap entry"
+        );
+        {
+            let sched = lock(&timer_arc.schedule);
+            assert!(
+                sched.set && sched.pending,
+                "timer lost its set/pending state"
+            );
+            assert_eq!(sched.generation, ga);
+        }
+
+        // The surviving entry is the one that fires.
+        ctx.wait_finished(1);
+        wait_timer(timer, 0);
+        assert_eq!(*lock(&ctx.finished), 1);
+        close_timer(timer);
+        drop(timer_arc);
+        wait_live(base_works);
+        wait_live(base_timers);
+    }
+
+    /// Generation numbers must follow commit order: `set_timer` may only take its generation
+    /// while `timer.schedule` is held. Hold the schedule mutex, let a racing set block on it,
+    /// and prove no generation was consumed until the lock was released.
+    #[test]
+    fn timer_generation_is_assigned_under_the_schedule_lock() {
+        let _serial = serial();
+        let base_works = live_works();
+        let base_timers = live_timers();
+        warm_pool();
+        let ctx = Ctx::new(false);
+        let timer = create_timer(plain, &ctx);
+        let timer_arc = lookup_timer(timer).expect("timer live");
+        let handle = timer as usize;
+        let before = NEXT_GENERATION.load(SeqCst);
+
+        let held = lock(&timer_arc.schedule);
+        let setter = std::thread::spawn(move || {
+            set_timer_rel(handle as *mut c_void, 3_600_000, 0);
+        });
+        // `set_timer` takes `pool.queue` before blocking on `timer.schedule`; once the queue
+        // lock is held, the racing call is parked at the schedule lock.
+        let start = Instant::now();
+        loop {
+            if pool().queue.try_lock().is_err() {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "SetThreadpoolTimer never reached timer.schedule"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            NEXT_GENERATION.load(SeqCst),
+            before,
+            "set_timer took a generation before holding timer.schedule"
+        );
+        drop(held);
+        setter.join().unwrap();
+
+        let after = NEXT_GENERATION.load(SeqCst);
+        assert_eq!(
+            after,
+            before + 1,
+            "the set did not commit exactly one generation"
+        );
+        {
+            let sched = lock(&timer_arc.schedule);
+            // `fetch_add` returns the pre-increment value: the set committed `before`.
+            assert_eq!(sched.generation, before);
+            assert!(sched.set && sched.pending);
+        }
+        assert_eq!(timer_heap_generations(&timer_arc), vec![before]);
+
+        cancel_timer(timer);
+        assert!(timer_heap_generations(&timer_arc).is_empty());
+        close_timer(timer);
+        drop(timer_arc);
+        wait_live(base_works);
+        wait_live(base_timers);
+    }
+
+    /// The cancel variant of the same race: a cancel preempted before its prune must not remove
+    /// the entry a later set's generation pushed. The prune carries the cancelling generation and
+    /// only removes entries strictly older than it.
+    #[test]
+    fn timer_older_cancel_prune_cannot_erase_a_newer_generation() {
+        let _serial = serial();
+        let base_works = live_works();
+        let base_timers = live_timers();
+        warm_pool();
+        let ctx = Ctx::new(false);
+        let timer = create_timer(plain, &ctx);
+        let timer_arc = lookup_timer(timer).expect("timer live");
+
+        // A commits a cancel (generation GA) and is preempted before pruning.
+        let ga = NEXT_GENERATION.fetch_add(1, SeqCst);
+        {
+            let mut sched = lock(&timer_arc.schedule);
+            sched.set = false;
+            sched.pending = false;
+            sched.generation = ga;
+        }
+        // B commits a set GB and pushes its entry.
+        let gb = NEXT_GENERATION.fetch_add(1, SeqCst);
+        {
+            let mut sched = lock(&timer_arc.schedule);
+            sched.set = true;
+            sched.pending = true;
+            sched.generation = gb;
+        }
+        assert!(schedule_entry(
+            &timer_arc,
+            Instant::now() + Duration::from_millis(1),
+            gb
+        ));
+        // A resumes and runs its cancel prune.
+        prune_scheduler_entries(&timer_arc, ga);
+        assert_eq!(
+            timer_heap_generations(&timer_arc),
+            vec![gb],
+            "the stale cancel prune removed the newer generation's entry"
+        );
+
+        ctx.wait_finished(1);
+        wait_timer(timer, 0);
+        assert_eq!(*lock(&ctx.finished), 1);
+        close_timer(timer);
+        drop(timer_arc);
+        wait_live(base_works);
+        wait_live_timers(base_timers);
+    }
+
+    /// A scheduler spawn failure must not leave the timer claiming a live schedule: the call
+    /// clears `pending`, pushes nothing, and the next SetThreadpoolTimer* retries and fires.
+    #[test]
+    fn timer_failed_scheduler_start_clears_pending_and_retries() {
+        let _serial = serial();
+        let base_works = live_works();
+        let base_timers = live_timers();
+        warm_pool();
+        let ctx = Ctx::new(false);
+        let base_heap = scheduler_heap_len();
+        let timer = create_timer(plain, &ctx);
+        let timer_arc = lookup_timer(timer).expect("timer live");
+
+        FAIL_SCHEDULER_START_ONCE.store(true, SeqCst);
+        set_timer_rel(timer, 3_600_000, 0);
+        {
+            let sched = lock(&timer_arc.schedule);
+            assert!(
+                !sched.pending,
+                "a failed schedule_entry left the timer pending"
+            );
+            assert!(sched.set, "the set call should still be recorded as set");
+        }
+        assert!(
+            timer_is_set(timer),
+            "IsThreadpoolTimerSet should report the most recent set call"
+        );
+        assert_eq!(
+            scheduler_heap_len(),
+            base_heap,
+            "a failed schedule_entry pushed an entry"
+        );
+
+        // The next set retries the spawn and the timer fires.
+        set_timer_rel(timer, 1, 0);
+        ctx.wait_finished(1);
+        wait_timer(timer, 0);
+        assert_eq!(*lock(&ctx.finished), 1);
+        close_timer(timer);
+        drop(timer_arc);
+        wait_live(base_works);
+        wait_live_timers(base_timers);
+    }
+
+    /// A Close racing a Set that already resolved the Arc (as `set_timer` holds it) must not
+    /// leave a stale heap entry or re-arm the timer: the closed check refuses the set.
+    #[test]
+    fn timer_close_racing_a_resolved_set_does_not_rearm() {
+        let _serial = serial();
+        let base_works = live_works();
+        let base_timers = live_timers();
+        warm_pool();
+        let ctx = Ctx::new(false);
+        let base_heap = scheduler_heap_len();
+        let timer = create_timer(plain, &ctx);
+        let timer_arc = lookup_timer(timer).expect("timer live");
+
+        close_timer(timer);
+        let due = relative_ms(1);
+        assert!(
+            !set_timer(&timer_arc, (&due as *const i64).cast(), 0),
+            "a set that already resolved the Arc re-armed a closed timer"
+        );
+        assert_eq!(
+            scheduler_heap_len(),
+            base_heap,
+            "the closed timer's set left a stale heap entry"
+        );
+        drop(timer_arc);
+        wait_live(base_works);
+        wait_live_timers(base_timers);
+    }
+
+    /// WaitForThreadpoolTimerCallbacks(timer, FALSE) must block while the timer's callback is
+    /// running (the work-object test covers the same contract for work objects).
+    #[test]
+    fn timer_wait_without_cancel_blocks_for_the_running_callback() {
+        let _serial = serial();
+        let base_works = live_works();
+        let base_timers = live_timers();
+        warm_pool();
+        let ctx = Ctx::new(true);
+        let _gate = GateRelease(&ctx);
+        let timer = create_timer(plain, &ctx);
+        let handle = timer as usize;
+
+        set_timer_rel(timer, 1, 0);
+        ctx.wait_entered(1);
+        let (tx, rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            wait_timer(handle as *mut c_void, 0);
+            tx.send(()).unwrap();
+        });
+        let early = rx.recv_timeout(Duration::from_millis(100));
+        ctx.gate.release();
+        assert!(
+            early.is_err(),
+            "WaitForThreadpoolTimerCallbacks returned while the callback was still running"
+        );
+        assert!(
+            rx.recv_timeout(Duration::from_secs(20)).is_ok(),
+            "wait never returned"
+        );
+        waiter.join().unwrap();
+        ctx.wait_finished(1);
+        close_timer(timer);
+        wait_live(base_works);
+        wait_live_timers(base_timers);
     }
 }

@@ -93,19 +93,44 @@ lists the directory a `CreateFileW` handle opened (host entries of that director
 for information classes 1-3, synchronously (event and APC ignored), with the optional wildcard pattern of the first call.
 
 `api-ms-win-core-threadpool` (`src/api_ms_win_core_threadpool.rs`) serves the system thread pool's
-work objects: `CreateThreadpoolWork`, `SubmitThreadpoolWork`, `WaitForThreadpoolWorkCallbacks`,
-`CloseThreadpoolWork`, `CallbackMayRunLong`, `DisassociateCurrentThreadFromCallback` and the
-default environment's `Initialize`/`DestroyThreadpoolEnvironment`. One process-wide pool is made on
-the first submission with `min(CPUs, 500)` host threads running guest callbacks between the thread
-hooks, a FIFO queue, and one extra thread per `CallbackMayRunLong` call while every worker is busy;
-nothing creates a thread per item. An environment naming a custom pool, cleanup group, cancel or
-finalization callback, activation context, flags or a priority is refused with
-`ERROR_INVALID_PARAMETER` and one log line naming the field. `CloseThreadpoolWork` drops the handle
-at once and the object after its last callback returns. A host panic inside a callback is caught at
-the worker, accounted for, logged once, and the worker returns to the pool. Workers live until the
-process exits: there is no idle retirement and the pool never shrinks, so a `CallbackMayRunLong`
-storm leaves up to 500 guest stacks reserved for the process's lifetime; a title that never calls it
-stays at `min(CPUs, 500)` threads. Timers, waits and I/O completion ports are not implemented.
+work objects and timer objects: `CreateThreadpoolWork`, `SubmitThreadpoolWork`,
+`WaitForThreadpoolWorkCallbacks`, `CloseThreadpoolWork`, `CreateThreadpoolTimer`,
+`SetThreadpoolTimer`, `SetThreadpoolTimerEx`, `IsThreadpoolTimerSet`,
+`WaitForThreadpoolTimerCallbacks`, `CloseThreadpoolTimer`, `CallbackMayRunLong`,
+`DisassociateCurrentThreadFromCallback` and the default environment's
+`Initialize`/`DestroyThreadpoolEnvironment`. One process-wide pool is made on the first submission
+or timer firing with `min(CPUs, 500)` host threads running guest callbacks between the thread hooks,
+a FIFO queue, and one extra thread per `CallbackMayRunLong` call while every worker is busy; nothing
+creates a thread per item. An environment naming a custom pool, cleanup group, cancel or finalization
+callback, activation context, flags or a priority is refused with `ERROR_INVALID_PARAMETER` and one
+log line naming the field. `CloseThreadpoolWork` drops the handle at once and the object after its
+last callback returns. A timer is driven by one process-wide scheduler thread that queues its
+callback onto the same pool: a negative FILETIME is relative in 100 ns units, zero or a positive
+FILETIME is absolute since 1601 (UTC), a zero period fires once and a positive period repeats until
+the timer is cancelled (`SetThreadpoolTimer` with a NULL due time); a NULL due time stops new
+callbacks while callbacks already queued still run, and `WaitForThreadpoolTimerCallbacks` with
+cancel drops queued callbacks but does not itself cancel the timer. `IsThreadpoolTimerSet` follows
+whether the most recent set passed a non-NULL due time; `SetThreadpoolTimerEx` returns TRUE when
+the timer's previous state was "set" and no callback is queued or running (MSDN's remark, and
+Wine's `tp_set_timer` returns its `timer_set` flag, which stays TRUE after a one-shot fires), and
+FALSE when the timer was never set or its callback is in progress or about to commence.
+`msWindowLength` is accepted and has no effect (callbacks fire at the due time). The scheduler
+thread is one per process, started by the first successful `SetThreadpoolTimer*` call and never
+retired; a failed start is retried on the next call and leaves that timer's pending state clear,
+and the scheduler catches a host panic, logs it once and keeps running (a firing in progress at
+that moment may be missed). Generations are assigned while the timer's `schedule` mutex is held,
+so generation-number order equals commit order. Replacing, cancelling or closing a timer prunes
+its stale scheduler-heap entries at once, one-directionally by generation: a call preempted before
+its push only ever removes entries older than its own generation, and re-checks the current
+generation before pruning or pushing, so it cannot erase the current or a newer generation's
+entry. `CloseThreadpoolTimer` drops the
+handle at once and stops future firings; queued callbacks may still run, a running callback
+finishes, and the object is released after its last callback returns. A host panic inside a
+callback is caught at the worker, accounted for, logged once, and the worker returns to the pool.
+Workers live until the process exits: there is no idle retirement and the pool never shrinks, so
+a `CallbackMayRunLong` storm leaves up to 500 guest stacks reserved for the process's lifetime; a
+title that never calls it stays at `min(CPUs, 500)` threads. Waits and I/O completion ports are
+not implemented.
 
 `steam_api64` (`src/steam_api64.rs`) is an offline Steamworks client: `SteamAPI_Init` succeeds, the title is
 reported as started by Steam, interface getters return a zeroed object, `GetSteamID` returns one fixed local account,
