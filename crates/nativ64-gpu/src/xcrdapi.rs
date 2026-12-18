@@ -432,6 +432,28 @@ unsafe fn execute(r: &Request) -> Result<(), HRESULT> {
     )
 }
 
+/// Logs a failed read: the first of each options value, and every one with `NATIV64_XCRD_LOG`
+/// set (options, destination range, name), so that memory a read left unwritten can be found.
+fn log_failure(r: &Request, name: &str, hr: HRESULT) {
+    static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    static ALL: OnceLock<bool> = OnceLock::new();
+    let first = {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let new = !seen.contains(&r.options);
+        if new {
+            seen.push(r.options);
+        }
+        new
+    };
+    if first || *ALL.get_or_init(|| std::env::var_os("NATIV64_XCRD_LOG").is_some()) {
+        eprintln!(
+            "nativ64: DirectStorage read failed {hr:#x}: options {:#x}, destination {:#x}+{:#x}, \
+             source size {:#x} {name}",
+            r.options, r.destination as usize, r.destination_size, r.source_size
+        );
+    }
+}
+
 unsafe fn record_failure(q: &QueueState, f: Failure) {
     let first = {
         let mut g = lock(q);
@@ -458,6 +480,7 @@ unsafe extern "win64" fn q_submit(q: Q) {
         match c {
             Command::Read(r, name) => {
                 if let Err(hr) = execute(&r) {
+                    log_failure(&r, &name, hr);
                     first_failure.get_or_insert(hr);
                     record_failure(
                         &(*q).data,
