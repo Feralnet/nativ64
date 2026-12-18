@@ -208,6 +208,10 @@ static QUEUED: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 #[cfg(test)]
 static TEST_DESTROYS: AtomicUsize = AtomicUsize::new(0);
 
+/// Map entries visited by eviction scans (tests).
+#[cfg(test)]
+static TEST_EVICT_SCAN_ITEMS: AtomicUsize = AtomicUsize::new(0);
+
 /// `(jobs, words)` waiting for a compile thread.
 pub fn queued() -> (usize, usize) {
     (
@@ -945,6 +949,10 @@ pub struct Pipelines<'g> {
     waited: u128,
     /// Serials evicted by the residency budget (to count their rebuilds).
     evicted: HashSet<u64>,
+    /// Resident (built) SPIR-V words and pipeline count, kept up to date on every insert,
+    /// drain and eviction, so `evict` skips its full scan when the budgets already fit.
+    resident_words: usize,
+    resident_count: usize,
     /// Translation budget of one execute (`None`: unbounded), and the translation time spent
     /// by `get` since the last `prefetch` started.
     budget: Option<Duration>,
@@ -971,6 +979,8 @@ impl<'g> Pipelines<'g> {
             async_words: async_words(),
             waited: 0,
             evicted: HashSet::default(),
+            resident_words: 0,
+            resident_count: 0,
             // `NATIV64_ASYNC_COMPILE=0` compiles everything on the replay thread: nothing
             // is deferred, whatever the translation time
             budget: translate_budget().filter(|_| async_words() != usize::MAX),
@@ -1027,10 +1037,14 @@ impl<'g> Pipelines<'g> {
             slot.outcome = match done.made {
                 Ok(DoneMade::Built(built)) => {
                     self.gpu.pipeline_added();
+                    self.resident_words += built.words;
+                    self.resident_count += 1;
                     Outcome::Built(built)
                 }
                 Ok(DoneMade::Pipeline(pipeline)) => {
                     self.gpu.pipeline_added();
+                    self.resident_words += b.words;
+                    self.resident_count += 1;
                     Outcome::Built(Built { pipeline, ..b })
                 }
                 Err(why) => {
@@ -1233,6 +1247,10 @@ impl<'g> Pipelines<'g> {
                 super::dxrender::stats::add(&super::dxrender::stats::PIPE_REBUILDS, 1);
             }
             let o = self.settle(&key, pd, rect, built);
+            if let Outcome::Built(b) = &o {
+                self.resident_words += b.words;
+                self.resident_count += 1;
+            }
             self.map.insert(
                 key.clone(),
                 Entry {
@@ -1337,6 +1355,10 @@ impl<'g> Pipelines<'g> {
                     super::dxrender::stats::add(&super::dxrender::stats::PIPE_REBUILDS, 1);
                 }
                 let o = self.settle(&k, job.pd, job.rect, built);
+                if let Outcome::Built(b) = &o {
+                    self.resident_words += b.words;
+                    self.resident_count += 1;
+                }
                 self.map.insert(
                     k,
                     Entry {
@@ -1391,18 +1413,12 @@ impl<'g> Pipelines<'g> {
     /// the key of the lookup being served: it is never evicted by its own call.
     fn evict(&mut self, protect: Option<&Key>) {
         loop {
+            let Some((keys, resident)) =
+                evict_scan(&self.map, protect, self.resident_words, self.resident_count)
+            else {
+                return;
+            };
             let done = self.gpu.done_through();
-            let mut keys: Vec<Key> = Vec::new();
-            let mut resident: Vec<(usize, u64, usize)> = Vec::new();
-            for (k, e) in self.map.iter() {
-                if Some(k) == protect {
-                    continue;
-                }
-                if let Outcome::Built(b) = &e.outcome {
-                    resident.push((keys.len(), e.last_used, b.words));
-                    keys.push(k.clone());
-                }
-            }
             let picks = lru_evict(
                 &resident,
                 done,
@@ -1419,6 +1435,8 @@ impl<'g> Pipelines<'g> {
                 };
                 self.evicted.insert(k.0);
                 if let Outcome::Built(b) = e.outcome {
+                    self.resident_words = self.resident_words.saturating_sub(b.words);
+                    self.resident_count -= 1;
                     // SAFETY: its last submission has finished (`done_through`); it is in no
                     // command buffer still running.
                     unsafe { self.gpu.device.destroy_pipeline(b.pipeline, None) };
@@ -1427,6 +1445,34 @@ impl<'g> Pipelines<'g> {
             }
         }
     }
+}
+
+/// The full scan of the resident map `evict` would do, or `None` when the residency
+/// counters already fit the budgets: nothing can be evicted, so no entry is visited.
+/// The scan itself is unchanged — same keys, same `(index, last_used, words)` rows.
+fn evict_scan(
+    map: &HashMap<Key, Entry>,
+    protect: Option<&Key>,
+    resident_words: usize,
+    resident_count: usize,
+) -> Option<(Vec<Key>, Vec<(usize, u64, usize)>)> {
+    if resident_words <= resident_words_budget() && resident_count <= resident_count_budget() {
+        return None;
+    }
+    #[cfg(test)]
+    TEST_EVICT_SCAN_ITEMS.fetch_add(map.len(), Ordering::Relaxed);
+    let mut keys: Vec<Key> = Vec::new();
+    let mut resident: Vec<(usize, u64, usize)> = Vec::new();
+    for (k, e) in map.iter() {
+        if Some(k) == protect {
+            continue;
+        }
+        if let Outcome::Built(b) = &e.outcome {
+            resident.push((keys.len(), e.last_used, b.words));
+            keys.push(k.clone());
+        }
+    }
+    Some((keys, resident))
 }
 
 /// Of the resident pipelines `(index, last_used, words)`, the indices to destroy to fit the
@@ -4078,7 +4124,7 @@ mod driver_cap_tests {
 
 #[cfg(test)]
 mod residency_tests {
-    use super::lru_evict;
+    use super::*;
 
     /// `(index, last_used, words)` resident entries.
     fn r(entries: &[(u64, usize)]) -> Vec<(usize, u64, usize)> {
@@ -4124,5 +4170,66 @@ mod residency_tests {
         let e = r(&[(1, 10), (2, 20)]);
         assert!(lru_evict(&e, 100, 30, 2).is_empty());
         assert!(lru_evict(&[], 100, 0, 0).is_empty());
+    }
+
+    fn built_stub(words: usize) -> Built {
+        Built {
+            pipeline: vk::Pipeline::null(),
+            mesh: false,
+            task: false,
+            layouts: Layouts {
+                layout: vk::PipelineLayout::null(),
+                set1: None,
+            },
+            rows: Vec::new(),
+            pointers: Vec::new(),
+            color: Vec::new(),
+            depth: None,
+            vertex_slots: Vec::new(),
+            strip_cut: false,
+            topology_type: 0,
+            topology: vk::PrimitiveTopology::POINT_LIST,
+            words,
+        }
+    }
+
+    #[test]
+    fn a_steady_state_under_budget_visits_no_entry() {
+        // 1000 resident pipelines under both default budgets, looked up again and again:
+        // the eviction scan must not visit a single entry.
+        let mut map: HashMap<Key, Entry> = HashMap::default();
+        for i in 0..1000u64 {
+            map.insert(
+                (i, false, Vec::new(), 32),
+                Entry {
+                    outcome: Outcome::Built(built_stub(1000)),
+                    last_used: 1,
+                },
+            );
+        }
+        let words = 1000 * 1000;
+        let before = TEST_EVICT_SCAN_ITEMS.load(Ordering::Relaxed);
+        for _ in 0..10_000 {
+            assert!(evict_scan(&map, None, words, map.len()).is_none());
+        }
+        assert_eq!(
+            TEST_EVICT_SCAN_ITEMS.load(Ordering::Relaxed),
+            before,
+            "steady state under budget: no map entry visited"
+        );
+        // over the word budget the scan runs and counts its items, with the same rows as before
+        let over = resident_words_budget() + 1;
+        let (keys, resident) = evict_scan(&map, None, over, map.len()).unwrap();
+        assert_eq!(resident.len(), 1000);
+        assert_eq!(keys.len(), 1000);
+        assert_eq!(
+            TEST_EVICT_SCAN_ITEMS.load(Ordering::Relaxed),
+            before + 1000
+        );
+        // the protected key is still excluded from the scan
+        let protect = (0u64, false, Vec::new(), 32);
+        let (keys, resident) = evict_scan(&map, Some(&protect), over, map.len()).unwrap();
+        assert_eq!(resident.len(), 999);
+        assert!(!keys.contains(&protect));
     }
 }
