@@ -109,7 +109,7 @@ struct Watch {
     epoch: u64,
     /// The cursors below it lost part of the log.
     floor: u64,
-    /// Pages found written: epoch of the scan, start, end.
+    /// Writes and new registrations, ordered by epoch: epoch, start, end.
     log: Vec<(u64, usize, usize)>,
 }
 
@@ -203,6 +203,11 @@ impl Watch {
         if unsafe { libc::ioctl(self.uffd, UFFDIO_REGISTER, &mut reg) } < 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
+        // The first scan of a new mapping cannot tell what happened before registration.
+        // Mark it for *all* older cursors, including textures checking it through an alias.
+        self.epoch += 1;
+        self.log.push((self.epoch, start, end));
+        self.trim_log();
         self.runs.insert(start, end);
         Ok(())
     }
@@ -225,6 +230,11 @@ impl Watch {
             .filter(|(s, e)| **s < end && start < **e)
             .map(|(s, e)| (*s, *e))
             .collect();
+        // Registering a disjoint run (even a failed attempt) says nothing about writes
+        // to existing runs. Only tearing down a watch loses their history.
+        if gone.is_empty() {
+            return;
+        }
         for (s, e) in gone {
             self.runs.remove(&s);
             self.unregister(s, e);
@@ -232,6 +242,15 @@ impl Watch {
         // whoever looked before cannot know what happened in between
         self.floor = self.epoch + 1;
         self.log.clear();
+    }
+
+    fn trim_log(&mut self) {
+        profile::count_max(Count::LogMax, self.log.len() as u64);
+        if self.log.len() > LOG_MAX {
+            profile::count(Count::LogDrops, 1);
+            self.log.clear();
+            self.floor = self.epoch + 1;
+        }
     }
 
     fn covered(&self, start: usize, end: usize) -> bool {
@@ -364,18 +383,16 @@ fn look(range: (usize, usize), cursor: &mut Cursor) -> Option<bool> {
         }
         let hit = seen < w.floor
             || seen == 0
-            || w.log.iter().any(|&(at, s, e)| {
-                at > seen
-                    && std::iter::once(&(start, end))
+            || w.log
+                .iter()
+                .rev()
+                .take_while(|r| r.0 > seen)
+                .any(|&(_, s, e)| {
+                    std::iter::once(&(start, end))
                         .chain(&others)
                         .any(|&(rs, re)| s < re && rs < e)
-            });
-        profile::count_max(Count::LogMax, w.log.len() as u64);
-        if w.log.len() > LOG_MAX {
-            profile::count(Count::LogDrops, 1);
-            w.log.clear();
-            w.floor = epoch + 1;
-        }
+                });
+        w.trim_log();
         Some(hit)
     })
     .flatten()
@@ -430,6 +447,45 @@ mod tests {
         }
         println!("skipped: no write watch");
         true
+    }
+
+    #[test]
+    fn adding_disjoint_runs_does_not_force_rehashes() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let a = map(9);
+        let run = (a, a + PAGE);
+        if unavailable(run) {
+            unmap(a, 9);
+            return;
+        }
+        let mut c = Cursor::default();
+        assert_eq!(written(run, &mut c), Some(true));
+        let mut rehashes = 0;
+        for i in 1..9 {
+            assert!(watch((a + i * PAGE, a + (i + 1) * PAGE)));
+            rehashes += usize::from(written(run, &mut c) != Some(false));
+        }
+        assert_eq!(rehashes, 0);
+        unmap(a, 9);
+    }
+
+    #[test]
+    fn a_newly_watched_range_is_dirty_for_every_older_cursor() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let a = map(2);
+        let first = (a, a + PAGE);
+        let second = (a + PAGE, a + 2 * PAGE);
+        if unavailable(first) {
+            unmap(a, 2);
+            return;
+        }
+        let mut old = Cursor::default();
+        assert_eq!(written(first, &mut old), Some(true));
+        assert!(watch(second));
+        assert_eq!(written(second, &mut Cursor::default()), Some(true));
+        assert_eq!(written(second, &mut old), Some(true));
+        assert_eq!(written(second, &mut old), Some(false));
+        unmap(a, 2);
     }
 
     #[test]
