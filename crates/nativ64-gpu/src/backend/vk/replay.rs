@@ -735,7 +735,8 @@ impl<'g> VkBackend<'g> {
                 passes += 1;
                 self.tex.staged = 0;
                 self.tex.more = false;
-                let r = gpu.submit_once(|d, cb| {
+                self.tex.recorded = false;
+                let r = gpu.submit_if(|d, cb| {
                     // the overlay's probe stamps a start/end pair around each submission
                     if let Some(o) = self.overlay.as_mut() {
                         o.probe_begin(cb);
@@ -744,8 +745,13 @@ impl<'g> VkBackend<'g> {
                     self.sync_textures(d, cb);
                     super::profile::stop(super::profile::Phase::SyncRec, t);
                     if let Some(o) = self.overlay.as_mut() {
-                        o.probe_end(cb);
+                        if self.tex.recorded {
+                            o.probe_end(cb);
+                        } else {
+                            o.probe_discard();
+                        }
                     }
+                    self.tex.recorded
                 });
                 self.tex.ring.end_submission(gpu);
                 if let Err(e) = &r {
@@ -1260,6 +1266,7 @@ impl<'g> VkBackend<'g> {
                     None
                 }
             };
+            self.tex.recorded = true;
             self.image_live += req.size;
             self.image_count += 1;
             Some(TitleImage {

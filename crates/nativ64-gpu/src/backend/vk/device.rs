@@ -24,6 +24,8 @@ thread_local! {
     /// Nanoseconds this thread's `submit_once` calls spent waiting for their fence, so a
     /// caller can leave the waits out of its own CPU time (the overlay's cpu line).
     static SUBMIT_WAIT_NS: Cell<u64> = const { Cell::new(0) };
+    #[cfg(test)]
+    pub(super) static SUBMITS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Zeroes the fence-wait counter of this thread.
@@ -958,6 +960,18 @@ impl Gpu {
     /// One pool, one command buffer and one fence are created on first use and reset for each
     /// call; the `submit` mutex is held for the whole call, so threads take turns.
     pub fn submit_once<F: FnOnce(&Device, vk::CommandBuffer)>(&self, record: F) -> Result<()> {
+        self.submit_if(|d, cb| {
+            record(d, cb);
+            true
+        })
+    }
+
+    /// As submit_once, but discard an empty recording when the caller returns false.
+    /// No fence was armed in that case. The next call resets the pool as usual.
+    pub(super) fn submit_if(
+        &self,
+        record: impl FnOnce(&Device, vk::CommandBuffer) -> bool,
+    ) -> Result<()> {
         let d = &self.device;
         let mut slot = self.submit.lock().unwrap();
         // SAFETY: the objects are owned by `self.submit` (destroyed in `Drop`), used only under
@@ -1008,8 +1022,13 @@ impl Gpu {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 ),
             )?;
-            record(d, cb);
+            let needed = record(d, cb);
             vk_try("vkEndCommandBuffer", d.end_command_buffer(cb))?;
+            if !needed {
+                return Ok(());
+            }
+            #[cfg(test)]
+            SUBMITS.with(|n| n.set(n.get() + 1));
             let cbs = [cb];
             let sub = [vk::SubmitInfo::default().command_buffers(&cbs)];
             let submitted = {

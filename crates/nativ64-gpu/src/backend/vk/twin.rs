@@ -243,6 +243,7 @@ impl VkBackend<'_> {
                 &[],
                 &b,
             );
+            self.tex.recorded = true;
             self.image_live += req.size;
             if let Some(Some(t)) = self.images.get_mut(&res) {
                 t.size += req.size;

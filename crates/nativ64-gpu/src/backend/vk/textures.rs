@@ -206,6 +206,10 @@ pub(super) struct TexState {
     /// Submissions that synced, to hash a texture once in each.
     pub(super) submission: u64,
     hole: Option<Hole>,
+    /// Set at every command source in sync_textures: copies, new image layouts
+    /// (including twins) and hole initialization. Descriptor updates alone run on
+    /// the host and need no queue submission.
+    pub(super) recorded: bool,
     /// The staging memory of the uploads, reset after each submission.
     pub(super) ring: super::staging::StagingRing,
     /// The storage image of binding 1's holes.
@@ -1286,6 +1290,7 @@ fn upload(
     // SAFETY: `cb` is recording outside a rendering instance; the staging buffer lives until
     // the submission is done; the image is in GENERAL.
     unsafe { d.cmd_copy_buffer_to_image(cb, buffer, t.image, vk::ImageLayout::GENERAL, &regions) };
+    tex.recorded = true;
     t.uploaded = Some(hash);
     t.uploads += 1;
     stats.uploads += 1;
@@ -1632,6 +1637,7 @@ impl<'g> VkBackend<'g> {
             vk::ImageViewType::TYPE_2D,
             clear,
         )?;
+        self.tex.recorded = true;
         let view = made.view;
         if wide {
             self.tex.hole_atomic64 = Some(made);
@@ -1674,6 +1680,7 @@ impl<'g> VkBackend<'g> {
         };
         let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
         let made = make_hole(d, self.gpu, cb, format, usage, ty, Some(clear))?;
+        self.tex.recorded = true;
         let view = made.view;
         self.tex.sampled_holes.insert(key, made);
         Some(view)
@@ -3923,6 +3930,32 @@ pub(super) mod tests {
     fn flat(rgba: [u8; 4]) -> usize {
         let d = desc(8, 8, 1, 28, 0, 0);
         resource_at(tiled_memory(&d, |_, _, _, _| rgba.to_vec()), d)
+    }
+
+    #[test]
+    fn unchanged_draws_submit_only_the_draw_until_the_texture_changes() {
+        use super::super::device::SUBMITS;
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let d = desc(8, 8, 1, 28, 0, 0);
+        let at = tiled_memory(&d, |_, _, _, _| vec![0, 0, 0, 255]);
+        let res = resource_at(at, d);
+        let target = texture(16, 8, 28, TARGET);
+        let t = table();
+        srv(res, None, t + 0x20);
+        let draw = [textured_draw(sampling_pipeline(SAMPLING()), rtv(target), t)];
+        b.execute(&draw);
+        let before = SUBMITS.with(|n| n.get());
+        b.execute(&draw);
+        assert_eq!(SUBMITS.with(|n| n.get()) - before, 1);
+        // SAFETY: committed writable bytes of our texture.
+        unsafe {
+            std::ptr::write_bytes(at as *mut u8, 0xee, Layout::new(&d).unwrap().size as usize)
+        };
+        b.execute(&draw);
+        assert_eq!(SUBMITS.with(|n| n.get()) - before, 3);
+        assert!(all_pixels(&b.read_back(target).unwrap(), [0xee; 4]));
     }
 
     #[test]

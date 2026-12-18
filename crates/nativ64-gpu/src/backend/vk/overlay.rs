@@ -155,6 +155,21 @@ impl Overlay {
         }
     }
 
+    /// The command buffer holding the start timestamp was empty and discarded.
+    /// If this was the first pair, its query reset was discarded too.
+    pub(super) fn probe_discard(&mut self) {
+        if let Some(p) = self.probe.as_mut().filter(|p| p.open) {
+            p.open = false;
+            p.pairs -= 1;
+            if p.pairs == 0 {
+                p.pending.pop_back();
+                p.cur = None;
+            } else if let Some(last) = p.pending.back_mut() {
+                last.pairs = p.pairs;
+            }
+        }
+    }
+
     /// A submission of the frame failed after its start stamp: drop the frame's probe.
     pub(super) fn probe_abort(&mut self) {
         if let Some(p) = self.probe.as_mut() {
@@ -1469,6 +1484,12 @@ mod tests {
             return;
         }
         for _ in 0..3 {
+            g.submit_if(|_d, cb| {
+                o.probe_begin(cb);
+                o.probe_discard();
+                false
+            })
+            .unwrap();
             g.submit_once(|_d, cb| {
                 o.probe_begin(cb);
                 o.probe_end(cb);
