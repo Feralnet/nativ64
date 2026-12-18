@@ -951,6 +951,12 @@ in the title run (pool peak, frame time).
   (captures from the user or public footage of the same screen). With several planes each one
   is also written alone as `frame_N_pK.png` (plane 0 is the 3D scene, plane 1 the UI), at 1080p
   at most, and the log prints each dump's format, size and a hash of its raw bytes.
+  The number in `frame_NNNNN.png` counts Vulkan presents. A trace using
+  `d3d12::frame::current_frame()` counts frame tokens issued by `WaitFrameEventX`. The next
+  token can arrive before the previous frame's readbacks finish, so two consecutive readbacks
+  can report the same token. To compare exposure with a PNG, group the measurements by the
+  present that follows them. For sparse dumps, check the sequence against the `dump frame`
+  lines before assuming a fixed offset. Compare plane 0 separately when the UI adds black bars.
 - `NATIV64_DUMP_TARGETS=<dir>` (with `NATIV64_DUMP_FRAMES`, same frames: 1, 2, 4, 8, ... and every
   60th) describes what the replay did in those frames: one `inspect: cmd` line per command, one
   `inspect: frame N draw` line per replayed draw (pipeline, targets, viewport, scissor, cull,
