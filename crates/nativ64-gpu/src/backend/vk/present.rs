@@ -320,7 +320,8 @@ impl DumpWriter {
     }
 
     /// The dumps skipped because the queue was full.
-    pub fn skipped(&self) -> u64 {
+    #[cfg(test)]
+    fn skipped(&self) -> u64 {
         self.skipped.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
