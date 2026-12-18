@@ -200,6 +200,26 @@ pub(super) fn scan(
     s.finish(wanted)
 }
 
+/// Check the descriptor bytes before reusing a whole-heap snapshot *within* a
+/// staging loop. Only uploads to device images run between passes, never title
+/// commands. Arm before reading slots so a concurrent CPU write dirties the next
+/// look. Missing watches and lost history always force a full read.
+pub(super) fn heaps_unchanged(heaps: &[Heap], cursors: &mut Vec<super::watch::Cursor>) -> bool {
+    use super::watch;
+    cursors.resize(heaps.len(), Default::default());
+    let mut clean = true;
+    for (h, cursor) in heaps.iter().zip(cursors) {
+        let range = (h.start as usize, h.end as usize);
+        let watched = watch::is_watched(range)
+            || table::committed_run(range.0)
+                .is_some_and(|run| run.1 >= range.1 && watch::watch(run));
+        if !watched || watch::written(range, cursor) != Some(false) {
+            clean = false;
+        }
+    }
+    clean
+}
+
 /// The registry indices the slots of `heaps` hold, in slot order, once each.
 pub(super) fn heap_indices(heaps: &[Heap]) -> Vec<u32> {
     let mut seen = Wanted::default();

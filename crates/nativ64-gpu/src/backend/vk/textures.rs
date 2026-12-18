@@ -179,6 +179,9 @@ pub(super) struct TexState {
     /// The staging cap stopped an upload of the last round: the next sync pass resumes it.
     extras_left: bool,
     pending_extras: Option<PendingExtras>,
+    heap_cursors: Vec<super::watch::Cursor>,
+    #[cfg(test)]
+    heaps_scanned: usize,
     #[cfg(test)]
     extras_sorted: usize,
     /// Every extra still marked NEVER has the same last whole-heap use.
@@ -1981,7 +1984,25 @@ impl<'g> VkBackend<'g> {
             if due {
                 self.tex.extras_at = Some((self.frames, self.tex.submission));
             }
-            let indices = super::residency::heap_indices(&self.tex.whole);
+            let cached = self
+                .tex
+                .pending_extras
+                .as_ref()
+                .filter(|p| resume && p.submission == self.tex.submission);
+            if cached.is_none() {
+                self.tex.heap_cursors.clear();
+            }
+            let clean =
+                super::residency::heaps_unchanged(&self.tex.whole, &mut self.tex.heap_cursors);
+            let indices = if let Some(p) = cached.filter(|_| clean) {
+                p.indices.clone()
+            } else {
+                #[cfg(test)]
+                {
+                    self.tex.heaps_scanned += 1;
+                }
+                super::residency::heap_indices(&self.tex.whole)
+            };
             if self.fill_extras(d, cb, &indices, resume) {
                 global_barrier(d, cb);
             }
@@ -3694,6 +3715,9 @@ pub(super) mod tests {
         }
         assert_eq!(passes, 3);
         assert_eq!(b.tex.extras_sorted, if swap { 6 } else { 3 });
+        if super::super::watch::is_watched((t as usize, t as usize + 96)) {
+            assert_eq!(b.tex.heaps_scanned, if swap { 2 } else { 1 });
+        }
         assert!(b.tex.pending_extras.is_none());
         assert!(!b.tex.extras_left);
     }
