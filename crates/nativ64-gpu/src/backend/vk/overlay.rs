@@ -104,8 +104,14 @@ pub(super) struct Overlay {
     /// The resolution drawn, and the one shown, of the last present.
     pub drawn: (u32, u32),
     pub shown: (u32, u32),
-    /// What the last present call took on the CPU.
+    /// The CPU ms our render thread worked on the frame in progress (its `execute` calls).
+    work_ms: f64,
+    /// What the last present call took on the CPU (added to `work_ms` at the present).
     cpu_ms: f64,
+    /// The per-frame GPU timestamp probe; None when the queue has no timestamps.
+    probe: Option<GpuProbe>,
+    /// The GPU ms of the last frame whose timestamps were read back.
+    gpu_ms: Option<f64>,
     /// The staging buffer the panel image is uploaded through.
     upload: Option<Upload>,
 }
@@ -119,9 +125,47 @@ impl Overlay {
             panel: None,
             drawn: (0, 0),
             shown: (0, 0),
+            work_ms: 0.0,
             cpu_ms: 0.0,
+            probe: None,
+            gpu_ms: None,
             upload: None,
         }
+    }
+
+    /// Arms the per-frame GPU timestamp probe (a no-op when the queue has no timestamps).
+    pub(super) fn attach_probe(&mut self, gpu: &super::Gpu) {
+        self.probe = GpuProbe::new(gpu);
+    }
+
+    /// At the first submission of a frame: reset a fresh probe slot and stamp its start.
+    pub(super) fn probe_begin(&mut self, cb: ash::vk::CommandBuffer) {
+        if let Some(p) = self.probe.as_mut() {
+            p.begin(cb);
+        }
+    }
+
+    /// At the last submission of a frame: stamp its end.
+    pub(super) fn probe_end(&mut self, cb: ash::vk::CommandBuffer) {
+        if let Some(p) = self.probe.as_mut() {
+            p.end(cb);
+        }
+    }
+
+    /// Reads back the frames whose timestamps are ready, without waiting for the GPU, and
+    /// keeps their GPU ms as the last measurement.
+    pub(super) fn poll_gpu(&mut self) {
+        if let Some(p) = self.probe.as_mut() {
+            p.poll();
+            if let Some(ms) = p.take_frame_ms() {
+                self.gpu_ms = Some(ms);
+            }
+        }
+    }
+
+    /// The CPU ms the render thread worked on the frame in progress (`execute` calls).
+    pub(super) fn note_work(&mut self, ms: f64) {
+        self.work_ms += ms;
     }
 
     /// The staging buffer of at least `need` bytes, re-made when the panel grew.
@@ -132,9 +176,11 @@ impl Overlay {
         self.upload.as_mut()
     }
 
-    /// A frame was presented; `cpu_ms` is what the present call took on the CPU.
-    pub(super) fn note_present(&mut self, cpu_ms: f64) {
-        self.cpu_ms = cpu_ms;
+    /// A frame was presented; `present_ms` is what the present call took on the CPU. The
+    /// frame's CPU time is that plus the render thread's work since the last present.
+    pub(super) fn note_present(&mut self, present_ms: f64) {
+        self.cpu_ms = self.work_ms + present_ms;
+        self.work_ms = 0.0;
         let now = std::time::Instant::now();
         let ms = self
             .last
@@ -170,18 +216,11 @@ impl Overlay {
             .iter()
             .copied()
             .fold(None, |m, t| Some(m.map_or(t, |m: f64| m.max(t))));
-        let cpu = self.cpu_ms;
-        sample.limit = match sample.gpu_ms {
-            Some(g) if g > 0.0 || cpu > 0.0 => {
-                if g >= cpu {
-                    Limit::Gpu
-                } else {
-                    Limit::Cpu
-                }
-            }
-            _ => Limit::Unknown,
-        };
-        sample.cpu_ms = Some(cpu);
+        if let Some(g) = self.gpu_ms {
+            sample.gpu_ms = Some(g);
+        }
+        sample.cpu_ms = Some(self.cpu_ms);
+        sample.limit = limit_of(sample.gpu_ms, sample.frame_ms, sample.cpu_ms);
     }
 
     /// The panel image, redrawn from `sample` when `REDRAW` has passed; `(rgba, w, h)`.
@@ -216,6 +255,162 @@ pub(super) fn low_avg(times: &[f64], pct: f64) -> Option<f64> {
     sorted.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
     let n = ((times.len() as f64 * pct).ceil() as usize).clamp(1, sorted.len());
     Some(sorted[..n].iter().sum::<f64>() / n as f64)
+}
+
+/// What limits the frame: the GPU when it was busy most of the frame (`gpu_ms` at least half
+/// of `frame_ms`), else the CPU. `-` only when nothing was measured.
+pub(super) fn limit_of(gpu_ms: Option<f64>, frame_ms: Option<f64>, cpu_ms: Option<f64>) -> Limit {
+    match (gpu_ms, frame_ms) {
+        (Some(g), Some(f)) if f > 0.0 => {
+            if g * 2.0 >= f {
+                Limit::Gpu
+            } else {
+                Limit::Cpu
+            }
+        }
+        _ => {
+            if cpu_ms.is_some() {
+                Limit::Cpu
+            } else {
+                Limit::Unknown
+            }
+        }
+    }
+}
+
+/// The ticks between two timestamps, masked to the queue's valid bits.
+pub(super) fn span_ticks(t0: u64, t1: u64, mask: u64) -> u64 {
+    t1.wrapping_sub(t0) & mask
+}
+
+/// How many probe slots (in-flight frames) the ring holds.
+const PROBE_SLOTS: usize = 8;
+
+/// Per-frame GPU timestamps for the panel, only when the panel is on: a ring of query pools,
+/// two timestamps per frame — at the first and at the last submission of the frame. The
+/// results are read back without waiting for the GPU; a frame not finished yet is read at a
+/// later present.
+pub(super) struct GpuProbe {
+    d: ash::Device,
+    /// Nanoseconds per timestamp tick, and the valid bits of a timestamp.
+    period: f64,
+    mask: u64,
+    slots: Vec<ash::vk::QueryPool>,
+    /// The next slot of the ring.
+    next: usize,
+    /// The slots of the frames submitted, oldest first, not read back yet.
+    pending: VecDeque<usize>,
+    /// The ticks of the frames read back since the last `take_frame_ms`.
+    accum_ticks: u64,
+    /// How many frames were read back since the last `take_frame_ms`.
+    accum_frames: u64,
+}
+
+impl GpuProbe {
+    /// None when the queue has no timestamps.
+    pub(super) fn new(gpu: &super::Gpu) -> Option<Self> {
+        let (period, bits) = gpu.timestamps();
+        if bits == 0 {
+            return None;
+        }
+        let mut slots = Vec::with_capacity(PROBE_SLOTS);
+        for _ in 0..PROBE_SLOTS {
+            // SAFETY: a valid description; the pool is destroyed by `Drop`.
+            let p = unsafe {
+                gpu.device.create_query_pool(
+                    &ash::vk::QueryPoolCreateInfo::default()
+                        .query_type(ash::vk::QueryType::TIMESTAMP)
+                        .query_count(2),
+                    None,
+                )
+            }
+            .ok()?;
+            slots.push(p);
+        }
+        Some(GpuProbe {
+            d: gpu.device.clone(),
+            period,
+            mask: u64::MAX >> (64 - bits.min(64)),
+            slots,
+            next: 0,
+            pending: VecDeque::new(),
+            accum_ticks: 0,
+            accum_frames: 0,
+        })
+    }
+
+    /// At the first submission of a frame: reset a fresh slot and stamp its start.
+    pub(super) fn begin(&mut self, cb: ash::vk::CommandBuffer) {
+        let slot = self.next;
+        self.next = (self.next + 1) % self.slots.len();
+        // SAFETY: `cb` is recording; the slot's previous frame finished frames ago (every
+        // submission of the replay is waited for before the next starts).
+        unsafe {
+            self.d
+                .cmd_reset_query_pool(cb, self.slots[slot], 0, 2);
+            self.d.cmd_write_timestamp(
+                cb,
+                ash::vk::PipelineStageFlags::TOP_OF_PIPE,
+                self.slots[slot],
+                0,
+            );
+        }
+        self.pending.push_back(slot);
+    }
+
+    /// At the last submission of the frame: stamp its end.
+    pub(super) fn end(&mut self, cb: ash::vk::CommandBuffer) {
+        let Some(&slot) = self.pending.back() else {
+            return;
+        };
+        // SAFETY: `cb` is recording; the start stamp of this frame was written.
+        unsafe {
+            self.d.cmd_write_timestamp(
+                cb,
+                ash::vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                self.slots[slot],
+                1,
+            );
+        }
+    }
+
+    /// Reads back the frames whose timestamps are ready, oldest first, without waiting.
+    pub(super) fn poll(&mut self) {
+        while let Some(&slot) = self.pending.front() {
+            let mut t = [0u64; 2];
+            // SAFETY: the two queries of the slot were written by its frame's submissions.
+            let r = unsafe {
+                self.d.get_query_pool_results(
+                    self.slots[slot],
+                    0,
+                    &mut t,
+                    ash::vk::QueryResultFlags::TYPE_64,
+                )
+            };
+            if r.is_err() {
+                break;
+            }
+            self.accum_ticks += span_ticks(t[0], t[1], self.mask);
+            self.accum_frames += 1;
+            self.pending.pop_front();
+        }
+    }
+
+    /// The GPU ms of the frames read back since the last call; None when none was.
+    pub(super) fn take_frame_ms(&mut self) -> Option<f64> {
+        let frames = std::mem::take(&mut self.accum_frames);
+        let ticks = std::mem::take(&mut self.accum_ticks);
+        (frames > 0).then(|| ticks as f64 * self.period / 1e6)
+    }
+}
+
+impl Drop for GpuProbe {
+    fn drop(&mut self) {
+        // SAFETY: the device is alive (the backend outlives the overlay), nothing is in use.
+        for p in &self.slots {
+            unsafe { self.d.destroy_query_pool(*p, None) };
+        }
+    }
 }
 
 /// The bitmap font: ASCII 32..=126 in a 6x10 cell, one byte per row, bit 5 the
@@ -578,22 +773,25 @@ pub(super) fn render(sample: &Sample, scale: u32) -> (Vec<u8>, u32, u32) {
         dim,
     );
     y += ch;
-    row(
-        &mut buf,
-        w,
-        h_max,
-        pad,
-        y,
-        scale,
-        "res",
-        &format!(
-            "{}x{} -> {}x{}",
-            sample.drawn.0, sample.drawn.1, sample.shown.0, sample.shown.1
-        ),
-        fg,
-        dim,
-    );
-    y += ch;
+    // The resolution only when both sizes are known (never a made-up 0x0).
+    if sample.drawn != (0, 0) && sample.shown != (0, 0) {
+        row(
+            &mut buf,
+            w,
+            h_max,
+            pad,
+            y,
+            scale,
+            "res",
+            &format!(
+                "{}x{} -> {}x{}",
+                sample.drawn.0, sample.drawn.1, sample.shown.0, sample.shown.1
+            ),
+            fg,
+            dim,
+        );
+        y += ch;
+    }
     let ver = match sample.rev {
         Some(r) => format!("nativ64 v{} ({r})", sample.version),
         None => format!("nativ64 v{}", sample.version),
@@ -938,6 +1136,60 @@ mod tests {
             assert!(glyph(c).unwrap().iter().any(|&r| r != 0), "glyph {c:#x}");
         }
         assert!(glyph(31).is_none() && glyph(127).is_none());
+    }
+
+    #[test]
+    fn the_limit_is_the_gpu_only_when_it_is_busy_most_of_the_frame() {
+        // busy at least half of the frame: gpu
+        assert_eq!(limit_of(Some(20.0), Some(30.0), Some(1.0)), Limit::Gpu);
+        assert_eq!(limit_of(Some(15.0), Some(30.0), Some(1.0)), Limit::Gpu);
+        // busy less than half: cpu
+        assert_eq!(limit_of(Some(14.9), Some(30.0), Some(1.0)), Limit::Cpu);
+        assert_eq!(limit_of(Some(0.5), Some(2262.0), Some(0.9)), Limit::Cpu);
+        // no frame time yet, but the cpu was measured: cpu
+        assert_eq!(limit_of(Some(5.0), None, Some(1.0)), Limit::Cpu);
+        assert_eq!(limit_of(None, Some(16.0), Some(1.0)), Limit::Cpu);
+        // nothing measured: -
+        assert_eq!(limit_of(None, None, None), Limit::Unknown);
+    }
+
+    #[test]
+    fn the_span_is_masked_to_the_valid_bits() {
+        assert_eq!(span_ticks(10, 25, u64::MAX), 15);
+        assert_eq!(span_ticks(25, 10, u64::MAX), u64::MAX - 14);
+        // 32 valid bits: the difference wraps in 32 bits
+        assert_eq!(span_ticks(0, u32::MAX as u64 + 5, 0xffff_ffff), 4);
+        assert_eq!(span_ticks(0, 0, 0xffff_ffff), 0);
+    }
+
+    #[test]
+    fn the_frame_timestamps_are_read_back_without_waiting() {
+        let Some(g) = super::super::tests::gpu_or_skip() else {
+            return;
+        };
+        let Some(mut p) = GpuProbe::new(&g) else { return };
+        assert_eq!(p.take_frame_ms(), None, "nothing read yet");
+        for _ in 0..2 {
+            g.submit_once(|_d, cb| {
+                p.begin(cb);
+                p.end(cb);
+            })
+            .unwrap();
+            p.poll();
+        }
+        let ms = p.take_frame_ms().expect("two frames were submitted and waited");
+        assert!(ms >= 0.0);
+        assert_eq!(p.take_frame_ms(), None, "taken");
+        // a slot reused after the ring turned is still readable
+        for _ in 0..PROBE_SLOTS {
+            g.submit_once(|_d, cb| {
+                p.begin(cb);
+                p.end(cb);
+            })
+            .unwrap();
+        }
+        p.poll();
+        assert!(p.take_frame_ms().is_some());
     }
 
     #[test]

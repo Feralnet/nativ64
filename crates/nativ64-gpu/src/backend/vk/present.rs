@@ -581,9 +581,12 @@ impl<'g> VkBackend<'g> {
         let gpu = self.gpu;
         let mut overlay = self.overlay.take();
         let sample = overlay.as_mut().map(|o| {
+            o.poll_gpu();
             let mut s = self.overlay_sample();
             o.fill_times(&mut s);
             o.drawn = (w, h);
+            s.drawn = o.drawn;
+            s.shown = win.size;
             s
         });
         let Some(sc) = self.window_swapchain(win, source_format) else {

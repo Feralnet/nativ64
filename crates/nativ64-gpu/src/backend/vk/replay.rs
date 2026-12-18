@@ -618,7 +618,11 @@ impl<'g> VkBackend<'g> {
             frames: 0,
             line_prev: None,
             times: super::gputime::GpuTimes::from_env(gpu),
-            overlay: super::overlay::enabled().then(super::overlay::Overlay::new),
+            overlay: super::overlay::enabled().then(|| {
+                let mut o = super::overlay::Overlay::new();
+                o.attach_probe(gpu);
+                o
+            }),
             dd: Default::default(),
             view: super::debugview::DebugView::from_env(),
             pm: Default::default(),
@@ -648,6 +652,8 @@ impl<'g> VkBackend<'g> {
         // no remap of the title's pages between the imports and the submissions that use them
         let _remaps = crate::xmem::gpu_submission();
         let t0 = std::time::Instant::now();
+        // what this call costs the render thread, for the overlay's cpu line (panel on only)
+        let cpu0 = self.overlay.is_some().then(std::time::Instant::now);
         super::capture::execute_begin(lists);
         // a record translated before keeps its device address: nothing else reads that memory
         // through `GpuMemory` again (records written in this execute note it as they translate)
@@ -701,6 +707,8 @@ impl<'g> VkBackend<'g> {
         let t_sync = std::time::Instant::now();
         let mut passes = 0u32;
         let step = super::profile::step(super::profile::Step::Sync);
+        // the overlay's probe stamps the first submission of the frame with a timestamp
+        let mut probed = false;
         if draws > 0 {
             // what the draws can read gets an image; the rest stays out of device memory
             let prep = super::profile::exec_timer(super::profile::Exec::PrepNs);
@@ -722,6 +730,12 @@ impl<'g> VkBackend<'g> {
                 self.tex.staged = 0;
                 self.tex.more = false;
                 let r = gpu.submit_once(|d, cb| {
+                    if !probed {
+                        probed = true;
+                        if let Some(o) = self.overlay.as_mut() {
+                            o.probe_begin(cb);
+                        }
+                    }
                     let t = super::profile::start();
                     self.sync_textures(d, cb);
                     super::profile::stop(super::profile::Phase::SyncRec, t);
@@ -757,6 +771,12 @@ impl<'g> VkBackend<'g> {
             // Recording that goes on for seconds is host work the title waits for, as a compile
             // is (`nativ64::stall`); the wait for the GPU after it is not marked.
             let mut long = nativ64::stall::busy_after(LONG_RECORD);
+            if !probed {
+                probed = true;
+                if let Some(o) = self.overlay.as_mut() {
+                    o.probe_begin(cb);
+                }
+            }
             if let Some(t) = self.times.as_mut() {
                 t.begin(d, cb);
             }
@@ -830,6 +850,9 @@ impl<'g> VkBackend<'g> {
                 f.end(d, cb);
             }
             host_barrier(d, cb);
+            if let Some(o) = self.overlay.as_mut() {
+                o.probe_end(cb);
+            }
             if let Some(t) = self.times.as_ref() {
                 t.end(d, cb);
             }
@@ -896,6 +919,9 @@ impl<'g> VkBackend<'g> {
             );
         }
         super::capture::execute_end(lists);
+        if let (Some(o), Some(c0)) = (self.overlay.as_mut(), cpu0) {
+            o.note_work(c0.elapsed().as_secs_f64() * 1e3);
+        }
     }
 
     /// Image of `res`, made (and moved to `GENERAL`) at first use; None when the resource is
