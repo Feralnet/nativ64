@@ -144,6 +144,15 @@ struct Hole {
     view: vk::ImageView,
 }
 
+/// The unprocessed suffix of one whole-heap round. The registry log invalidates
+/// classifications, while comparing the actual heap indices catches raw slot copies.
+struct PendingExtras {
+    submission: u64,
+    indices: Vec<u32>,
+    order: Vec<(u64, u32)>,
+    next: usize,
+}
+
 /// What `sync_textures` keeps between submissions.
 #[derive(Default)]
 pub(super) struct TexState {
@@ -169,6 +178,9 @@ pub(super) struct TexState {
     extras_at: Option<(u64, u64)>,
     /// The staging cap stopped an upload of the last round: the next sync pass resumes it.
     extras_left: bool,
+    pending_extras: Option<PendingExtras>,
+    #[cfg(test)]
+    extras_sorted: usize,
     /// Every extra still marked NEVER has the same last whole-heap use.
     extras_held: u64,
     /// By pipeline serial: what its shaders read of the resource heap.
@@ -1843,10 +1855,25 @@ impl<'g> VkBackend<'g> {
         // The room is the device's, not the heap's: what the title writes the least and what is
         // smallest comes first, so that the most textures a shader may name are in before it
         // is full (`extra_order`).
-        let mut order: Vec<(u64, u32)> =
-            indices.iter().map(|&i| (self.extra_order(i), i)).collect();
-        order.sort_by_key(|&(k, _)| k);
-        for &(_, i) in &order {
+        let saved = self
+            .tex
+            .pending_extras
+            .take()
+            .filter(|p| resume && p.submission == self.tex.submission && p.indices == indices);
+        let (order, start_at) = if let Some(p) = saved {
+            (p.order, p.next)
+        } else {
+            #[cfg(test)]
+            {
+                self.tex.extras_sorted += indices.len();
+            }
+            let mut order: Vec<(u64, u32)> =
+                indices.iter().map(|&i| (self.extra_order(i), i)).collect();
+            order.sort_by_key(|&(k, _)| k);
+            (order, 0)
+        };
+        let mut next = None;
+        for (at, &(_, i)) in order.iter().enumerate().skip(start_at) {
             if self.tex.wanted.contains(&i) {
                 continue;
             }
@@ -1908,6 +1935,22 @@ impl<'g> VkBackend<'g> {
                 }
                 _ => {}
             }
+            if self.tex.more {
+                // Initial pass still creates every image that fits. A resumed pass
+                // only uploads, so it can stop at the first deferred texture.
+                next.get_or_insert(at);
+                if resume {
+                    break;
+                }
+            }
+        }
+        if let Some(next) = next {
+            self.tex.pending_extras = Some(PendingExtras {
+                submission: self.tex.submission,
+                indices: indices.to_vec(),
+                order,
+                next,
+            });
         }
         self.extra = false;
         self.tex.extras_left = self.tex.more;
@@ -1991,6 +2034,7 @@ impl<'g> VkBackend<'g> {
         // 1. the registry indices that got a view or lost theirs since the last time
         let changed = self.tex.changes.get_or_insert_with(Consumer::new).changes();
         if let Some(&(last, _)) = changed.last() {
+            self.tex.pending_extras = None;
             let n = last as usize + 1;
             if self.tex.entries.len() < n {
                 self.tex.entries.resize(n, Entry::Hole);
@@ -3588,6 +3632,15 @@ pub(super) mod tests {
 
     #[test]
     fn a_round_of_extras_cut_by_the_staging_cap_is_uploaded_in_the_next_passes() {
+        staged_extras(false);
+    }
+
+    #[test]
+    fn copying_slots_during_staging_restarts_the_extra_order() {
+        staged_extras(true);
+    }
+
+    fn staged_extras(swap: bool) {
         let _changes = crate::backend::vk::tests::gpu_changes_lock();
         let Some(g) = gpu_or_skip() else { return };
         let mut b = VkBackend::new(&g);
@@ -3618,6 +3671,11 @@ pub(super) mod tests {
             b.tex.more = false;
             g.submit_once(|d, cb| b.extras_round(d, cb, true)).unwrap();
             b.tex.ring.end_submission(&g);
+            if swap && passes == 1 {
+                // SAFETY: disjoint 32-byte slots of our table. Move the last
+                // deferred texture before the saved cursor without a registry edit.
+                unsafe { std::ptr::swap_nonoverlapping(t as *mut u8, (t + 64) as *mut u8, 32) };
+            }
             if !b.tex.more || passes == 10 {
                 break;
             }
@@ -3628,6 +3686,8 @@ pub(super) mod tests {
             assert_eq!(uploads_of(&b, res), 1, "after {passes} passes");
         }
         assert_eq!(passes, 3);
+        assert_eq!(b.tex.extras_sorted, if swap { 6 } else { 3 });
+        assert!(b.tex.pending_extras.is_none());
         assert!(!b.tex.extras_left);
     }
 
