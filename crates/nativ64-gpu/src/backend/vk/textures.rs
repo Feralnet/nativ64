@@ -3668,7 +3668,7 @@ pub(super) mod tests {
             views: vec![],
         };
         s.draw(&Default::default(), 1, 0, &[heap], &reads);
-        assert!(s.wanted.is_empty());
+        assert!(s.finish().wanted.is_empty());
         // SAFETY: a slot of the table above.
         let index = unsafe { crate::d3d12::descriptor::registry_index_at(t) }.unwrap();
         assert_eq!(heap_indices(&[heap]), vec![index]);
@@ -4011,7 +4011,7 @@ pub(super) mod tests {
         let wanted = |ranges| {
             let mut s = super::super::residency::Scanner::default();
             s.table(&sig(ranges), 0, t, None);
-            s.wanted
+            s.finish().wanted
         };
         // one SRV at slot 1: neither its neighbours nor a sampler range
         let w = wanted(vec![range(0, 1, 1), range(3, 1, 2)]);

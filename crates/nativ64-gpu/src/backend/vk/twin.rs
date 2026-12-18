@@ -354,7 +354,7 @@ impl VkBackend<'_> {
             .or_insert_with(|| super::pipeline::heap_reads(pd));
         let mut scan = Scanner::default();
         scan.draw(args, pd.serial as usize, signature, &list.heaps, reads);
-        let (mut sampled, mut unordered) = self.tex.views_of_resources(&scan.wanted);
+        let (mut sampled, mut unordered) = self.tex.views_of_resources(&scan.finish().wanted);
         sampled.retain(|&r| self.behind(r).is_some());
         unordered.retain(|&r| self.behind(r).is_some());
         self.twins

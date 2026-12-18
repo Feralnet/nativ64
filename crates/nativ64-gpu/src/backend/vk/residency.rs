@@ -64,7 +64,8 @@ impl Heap {
 
 #[derive(Default)]
 pub(super) struct Scanner {
-    pub(super) wanted: HashSet<u32>,
+    /// Validated ranges, half open. Tables of different pipelines often overlap.
+    ranges: Vec<(u64, u64)>,
     /// The (pipeline, signature, slot, handle) tables already read: pipelines differ in the
     /// slots their shaders read.
     seen: HashSet<(usize, usize, u32, u64)>,
@@ -144,10 +145,7 @@ pub(super) fn scan(lists: &[Vec<Command>], reads: &mut HashMap<u64, HeapReads>) 
             }
         }
     }
-    Scan {
-        wanted: s.wanted,
-        whole: s.whole,
-    }
+    s.finish()
 }
 
 /// The registry indices the slots of `heaps` hold, in slot order, once each.
@@ -305,11 +303,78 @@ impl Scanner {
             log_once("the descriptor scan reached its cap: the rest is not made resident".into());
         }
         self.read += n;
-        for i in 0..n {
-            // SAFETY: inside the heap, or inside committed pages (checked above).
-            if let Some(index) = unsafe { registry_index_at(first + i * VIEW_SLOT) } {
-                self.wanted.insert(index);
+        if n != 0 {
+            self.ranges.push((first, first + n * VIEW_SLOT));
+        }
+    }
+
+    /// Keep the original cap and validation order. Only merge slots on the same
+    /// 32-byte grid: the fallback also accepts unaligned handles. No coverage
+    /// survives the execute, since the title can copy slots without registering
+    /// any new views, and GPU writes need not pass through the CPU.
+    fn visit(&mut self, mut slot: impl FnMut(u64)) {
+        self.ranges
+            .sort_unstable_by_key(|&(a, _)| (a % VIEW_SLOT, a));
+        let mut until = 0;
+        for &(mut first, end) in &self.ranges {
+            if first % VIEW_SLOT == until % VIEW_SLOT {
+                first = first.max(until);
+            }
+            until = first.max(end);
+            for at in (first..end).step_by(VIEW_SLOT as usize) {
+                slot(at);
             }
         }
+    }
+
+    pub(super) fn finish(mut self) -> Scan {
+        let mut wanted = HashSet::default();
+        self.visit(|at| {
+            // SAFETY: slots validated above in the same scan, before recording.
+            if let Some(index) = unsafe { registry_index_at(at) } {
+                wanted.insert(index);
+            }
+        });
+        Scan {
+            wanted,
+            whole: self.whole,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::d3d12::descriptor::VIEW_TAG;
+
+    #[test]
+    fn overlapping_tables_cost_one_read_per_slot() {
+        let heap = Heap::new(0x1000, 4096);
+        let mut scan = Scanner::default();
+        for i in 0..128 {
+            scan.slots(heap.start + i * VIEW_SLOT, 4096, Some(heap));
+        }
+        // A contained range must not move the frontier back. A shifted grid
+        // inside the same bytes names different slots.
+        scan.slots(heap.start + VIEW_SLOT, 1, Some(heap));
+        scan.slots(heap.start + 4, 2, Some(heap));
+        let mut visits = 0;
+        scan.visit(|_| visits += 1);
+        assert_eq!(visits, 4098);
+    }
+
+    #[test]
+    fn a_raw_slot_copy_changes_the_next_scan() {
+        let mut words = [0u32; 16];
+        words[..2].copy_from_slice(&[VIEW_TAG, 17]);
+        let wanted = |words: &[u32; 16]| {
+            let heap = Heap::new(words.as_ptr() as u64, 2);
+            let mut s = Scanner::default();
+            s.slots(heap.start, 2, Some(heap));
+            s.finish().wanted
+        };
+        assert_eq!(wanted(&words), HashSet::from_iter([17]));
+        words[..2].copy_from_slice(&[VIEW_TAG, 42]);
+        assert_eq!(wanted(&words), HashSet::from_iter([42]));
     }
 }
