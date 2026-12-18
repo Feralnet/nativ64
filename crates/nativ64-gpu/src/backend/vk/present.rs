@@ -169,12 +169,36 @@ fn write_dump_image(frame: u64, dir: &Path, suffix: &str, rb: &Readback) {
     }
 }
 
-/// One background thread writing the dumps: a bounded queue of `capacity` dumps, fed without
-/// blocking (a full queue skips the dump and counts it), flushed where a dump must be complete
-/// before the caller goes on.
+/// One background thread writing the dumps: a bounded queue of `capacity` dumps. A periodic
+/// dump is fed without blocking (a full queue skips it and counts it); an explicit one (a
+/// replay, a frame asked for by number) blocks until the queue has room. Flushed where a dump
+/// must be complete before the caller goes on.
+#[derive(Clone)]
 pub struct DumpWriter {
     tx: std::sync::mpsc::SyncSender<DumpMsg>,
     skipped: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// The writer the exit flush reaches without the backend lock (which the render thread may hold,
+/// or have died holding): its own static handle, registered when the backend spawns it.
+static EXIT_WRITER: std::sync::Mutex<Option<DumpWriter>> = std::sync::Mutex::new(None);
+
+/// Register `w` as the writer the exit flush drains.
+pub fn set_exit_writer(w: DumpWriter) {
+    *EXIT_WRITER.lock().unwrap_or_else(|e| e.into_inner()) = Some(w);
+}
+
+/// The end of a run without the backend lock: drain the registered dump writer, giving up after
+/// `limit` so a GPU that hangs (or a render thread that died holding the lock) cannot keep the
+/// process from exiting.
+pub fn flush_dumps_at_exit() {
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+    let w = EXIT_WRITER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(w) = w {
+        if !w.flush_timeout(LIMIT) {
+            eprintln!("nativ64-gpu: the exit dump flush did not finish in 5 s; going on without it");
+        }
+    }
 }
 
 impl DumpWriter {
@@ -200,6 +224,14 @@ impl DumpWriter {
             })
             .expect("the dump thread");
         Self { tx, skipped }
+    }
+
+    /// A writer whose queue nobody ever drains (tests): the flush can only time out.
+    #[cfg(test)]
+    pub(crate) fn stuck_for_test() -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::mem::forget(rx);
+        Self::from_sender(tx)
     }
 
     /// A writer over an existing channel (tests).
@@ -232,11 +264,32 @@ impl DumpWriter {
         }
     }
 
+    /// Queue one dump, waiting while the queue holds its capacity: an explicit dump (a replay, a
+    /// frame asked for by number) is never dropped.
+    pub fn submit_blocking(
+        &self,
+        frame: u64,
+        dir: std::path::PathBuf,
+        items: Vec<(Readback, String)>,
+    ) {
+        let _ = self.tx.send(DumpMsg::Job(DumpJob { frame, dir, items }));
+    }
+
     /// Wait until every queued dump is written.
     pub fn flush(&self) {
         let (tx, rx) = std::sync::mpsc::channel();
         if self.tx.send(DumpMsg::Flush(tx)).is_ok() {
             let _ = rx.recv();
+        }
+    }
+
+    /// Wait until every queued dump is written, at most `limit`; false when it did not finish.
+    pub fn flush_timeout(&self, limit: std::time::Duration) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if self.tx.send(DumpMsg::Flush(tx)).is_ok() {
+            rx.recv_timeout(limit).is_ok()
+        } else {
+            true
         }
     }
 
@@ -603,12 +656,22 @@ impl<'g> VkBackend<'g> {
     }
 
     /// Queue a whole dump (the frame and its planes) for the background writer, numbered at the
-    /// dump: when the queue is full the dump is skipped and counted, never blocking the present.
+    /// dump. A periodic dump is skipped and counted when the queue is full, never blocking the
+    /// present; an explicit one (a replay, or the frame `NATIV64_DUMP_DRAWS` names) blocks
+    /// until the queue has room, so it is always written.
     pub(super) fn submit_dump(&mut self, dir: &Path, items: Vec<(Readback, String)>) {
-        let w = self
-            .dump_writer
-            .get_or_insert_with(|| DumpWriter::spawn(2));
-        w.submit(self.frames, dir.to_path_buf(), items);
+        let explicit =
+            super::restore::replay_mode() || super::inspect::is_draws_frame(self.frames);
+        let w = self.dump_writer.get_or_insert_with(|| {
+            let w = DumpWriter::spawn(2);
+            set_exit_writer(w.clone());
+            w
+        });
+        if explicit {
+            w.submit_blocking(self.frames, dir.to_path_buf(), items);
+        } else {
+            w.submit(self.frames, dir.to_path_buf(), items);
+        }
     }
 
     /// Wait until every queued dump is on disk (a capture, a replay, the end of a run).
@@ -740,6 +803,43 @@ mod tests {
             t.elapsed() < std::time::Duration::from_millis(250),
             "submitting blocked on the slow writer"
         );
+    }
+
+    #[test]
+    fn three_explicit_dumps_in_a_row_with_a_slow_writer_are_all_on_disk() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<DumpMsg>(1);
+        let w = DumpWriter::from_sender(tx);
+        std::thread::spawn(move || {
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    DumpMsg::Job(job) => {
+                        // A slow writer: the PNG work, then a pause.
+                        for (rb, suffix) in &job.items {
+                            write_dump_image(job.frame, &job.dir, suffix, rb);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                    DumpMsg::Flush(reply) => {
+                        let _ = reply.send(());
+                    }
+                }
+            }
+        });
+        let dir =
+            std::env::temp_dir().join(format!("nativ64-dump-explicit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in [11, 12, 13] {
+            w.submit_blocking(f, dir.clone(), vec![(rgba_rb(), String::new())]);
+        }
+        w.flush();
+        for f in [11, 12, 13] {
+            assert!(
+                dir.join(format!("frame_{f:05}.png")).exists(),
+                "frame {f} was dropped"
+            );
+        }
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

@@ -670,8 +670,10 @@ impl VkBackend<'_> {
                         )),
                     }
                 }
-                // A capture's dumps are complete before the caller goes on.
+                // A capture's dumps are complete before the caller goes on, and an explicit
+                // dump is never dropped: drain the queue first so the submit cannot find it full.
                 if !items.is_empty() {
+                    self.flush_dumps();
                     self.submit_dump(&live_dir, items);
                 }
                 self.flush_dumps();

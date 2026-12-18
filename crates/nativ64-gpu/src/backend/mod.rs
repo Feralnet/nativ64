@@ -118,10 +118,11 @@ pub(crate) fn save_at_exit(gpu: &'static vk::Gpu) {
     fn save_once() {
         static DONE: std::sync::Once = std::sync::Once::new();
         DONE.call_once(|| {
-            // The end of a run: the queued dumps are on disk before the process exits.
-            if let Some((b, _)) = lock(&CURRENT).as_mut() {
-                b.flush_dumps();
-            }
+            // The end of a run: the queued dumps are on disk before the process exits. Without
+            // the backend lock: the render thread may hold it (a long execute, a hung GPU), or
+            // the exit may come from that very thread — the dump writer has its own handle, and
+            // the flush gives up after 5 s.
+            vk::flush_dumps_at_exit();
             if let Some(gpu) = GPU.get() {
                 gpu.save_pipeline_cache();
             }
@@ -213,6 +214,23 @@ pub fn with<R>(f: impl FnOnce(&mut dyn Backend) -> R) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exit_flush_returns_within_its_limit_while_the_backend_lock_is_held() {
+        // The render thread holds the backend lock for the whole call (a long execute, or it died
+        // holding it): the exit flush must not wait on it, and must give up on a stuck writer
+        // within its limit.
+        let _held = lock(&CURRENT);
+        // Nobody ever drains the queue: the flush cannot complete, only time out.
+        vk::set_exit_writer_for_test(vk::DumpWriter::stuck_for_test());
+        let t = std::time::Instant::now();
+        vk::flush_dumps_at_exit();
+        let elapsed = t.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_secs(5) && elapsed < std::time::Duration::from_secs(8),
+            "the exit flush returned after {elapsed:?}, not within its 5 s limit"
+        );
+    }
 
     #[test]
     fn null_backend_counts() {
