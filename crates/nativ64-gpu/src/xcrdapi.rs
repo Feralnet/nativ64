@@ -21,9 +21,13 @@
 //! accepted, and the first of each kind seen is logged. Output larger than the destination fails
 //! with `ERROR_INSUFFICIENT_BUFFER`, corrupt or truncated data with `ERROR_INVALID_DATA`.
 //!
+//! Options bit 21 (page destination): `destination` is a list of 64 KiB physical page numbers
+//! (`xmem`), one per page the bytes span from the offset in the first (`page_offset`, low 16
+//! bits); the data is made in a buffer, then written into the pages (`xmem::write_physical`).
+//!
 //! Not done (TODO, all fail the request with `E_NOTIMPL`): BCPack decompression (options bits
-//! 1..4), the further transforms (bits 5..20), page destinations (bit 21), physical
-//! page sources (bit 23), and GPU buffer/texture destinations. Fences: `EnqueueSignal` records
+//! 1..4), the further transforms (bits 5..20), physical page sources (bit 23), and GPU
+//! buffer/texture destinations. Fences: `EnqueueSignal` records
 //! the fence and value ([`signals`]) but signals nothing, as no `ID3D12Fence` exists yet. The
 //! error record is written as failure count, first failure HRESULT, command type, then the
 //! request name (64 bytes) and a copy of the request; the real layout is unconfirmed.
@@ -406,15 +410,41 @@ fn inflate(src: &[u8], dst: &mut [u8]) -> Result<usize, HRESULT> {
 /// Runs one read: memory or file source into the destination address, inflated when the zlib
 /// option is set. The request carries no uncompressed size, so `destination_size` is the limit
 /// and the inflated size may be smaller.
-unsafe fn execute(r: &Request) -> Result<(), HRESULT> {
-    if r.options & (OPT_BCPACK | OPT_TRANSFORMS | OPT_PAGE_DESTINATION | OPT_PHYSICAL_SOURCE) != 0 {
-        // TODO: BCPack, transforms, page and GPU destinations.
+pub(crate) unsafe fn execute(r: &Request) -> Result<(), HRESULT> {
+    if r.options & (OPT_BCPACK | OPT_TRANSFORMS | OPT_PHYSICAL_SOURCE) != 0 {
+        // TODO: BCPack, transforms and GPU destinations.
         return Err(E_NOTIMPL);
     }
     if r.destination.is_null() || r.source.is_null() {
         return Err(E_INVALIDARG);
     }
     let len = r.source_size as usize;
+    if r.options & OPT_PAGE_DESTINATION != 0 {
+        // The destination is a list of 64 KiB page numbers, one per page the bytes span from
+        // the offset in the first (low 16 bits): the data is made in a buffer, then written
+        // into those pages.
+        let offset = (r.page_offset & 0xffff) as usize;
+        let size = r.destination_size as usize;
+        let mut buf = vec![0u8; size];
+        let n = if r.options & OPT_ZLIB != 0 {
+            let mut scratch = vec![0u8; len];
+            read_source(r, &mut scratch)?;
+            inflate(&scratch, &mut buf)?
+        } else {
+            if len > size {
+                return Err(ERROR_INSUFFICIENT_BUFFER);
+            }
+            read_source(r, &mut buf[..len])?;
+            len
+        };
+        let count = (offset + n).div_ceil(crate::xmem::PHYSICAL_PAGE);
+        let list = std::slice::from_raw_parts(r.destination as *const usize, count);
+        return if crate::xmem::write_physical(list, offset, &buf[..n]) {
+            Ok(())
+        } else {
+            Err(E_INVALIDARG)
+        };
+    }
     if r.options & OPT_ZLIB != 0 {
         let mut scratch = vec![0u8; len];
         read_source(r, &mut scratch)?;

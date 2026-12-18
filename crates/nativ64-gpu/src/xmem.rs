@@ -1075,6 +1075,92 @@ fn add_view(p: &mut PhysicalPool, address: usize, slot: usize) {
     p.mapped.entry(slot).or_default().push(address);
 }
 
+/// Writes `data` into the physical pages numbered `numbers`, from byte `offset` of the first
+/// (a DirectStorage read to a page destination). A page is written through an address the
+/// title views it at with write access, as the title's own writes are (the write watch sees
+/// them), or else through a mapping of its slot made for the copy (a later map of the page
+/// records the change). False, with nothing written, when a number is not a live page or
+/// `numbers` is too short.
+pub fn write_physical(numbers: &[usize], offset: usize, data: &[u8]) -> bool {
+    enum To {
+        View(usize),
+        File(libc::c_int, usize),
+    }
+    let end = offset + data.len();
+    let Some(numbers) = numbers.get(..end.div_ceil(PHYSICAL_PAGE)) else {
+        return false;
+    };
+    let writable = |a: usize| {
+        matches!(
+            nativ64::api_ms_win_core_memory::allocation_protect(a).map(|p| p & HOST_PROTECTION),
+            Some(0x04 | 0x08 | 0x40 | 0x80)
+        )
+    };
+    let targets = {
+        let p = pool().lock().unwrap_or_else(|e| e.into_inner());
+        let mut t = Vec::with_capacity(numbers.len());
+        for &number in numbers {
+            let Some(slot) = live_slot(&p, number) else {
+                return false;
+            };
+            let view = p
+                .mapped
+                .get(&slot)
+                .and_then(|v| v.iter().copied().find(|&a| writable(a)));
+            match (view, slot_file(&p, slot)) {
+                (Some(a), _) => t.push(To::View(a)),
+                (None, Some((fd, at))) => t.push(To::File(fd, at)),
+                (None, None) => return false,
+            }
+        }
+        t
+    };
+    for (i, to) in targets.iter().enumerate() {
+        let (lo, hi) = (
+            offset.max(i * PHYSICAL_PAGE),
+            end.min((i + 1) * PHYSICAL_PAGE),
+        );
+        if lo >= hi {
+            continue;
+        }
+        let src = &data[lo - offset..hi - offset];
+        let within = lo - i * PHYSICAL_PAGE;
+        match *to {
+            // SAFETY: a page of the pool the title maps there; its other uses of the bytes race
+            // as on the console.
+            To::View(a) => unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), (a + within) as *mut u8, src.len())
+            },
+            To::File(fd, at) => {
+                // SAFETY: a fresh shared mapping of one slot of the pool file, unmapped below.
+                let m = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        PHYSICAL_PAGE,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_SHARED,
+                        fd,
+                        at as libc::off_t,
+                    )
+                };
+                if m == libc::MAP_FAILED {
+                    return false;
+                }
+                // SAFETY: `m` maps `PHYSICAL_PAGE` bytes and `within + src.len()` fits in them.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.as_ptr(),
+                        (m as *mut u8).add(within),
+                        src.len(),
+                    );
+                    libc::munmap(m, PHYSICAL_PAGE);
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Whether a physical page viewed in `start..end` is also viewed at another address (an
 /// alias made by `alias_pages` or a second map): writes through the other address do not
 /// show in a per-mapping write watch of this one.
@@ -2204,6 +2290,55 @@ mod tests {
             0
         );
         assert_eq!(huge, 0);
+    }
+
+    #[test]
+    fn a_page_destination_read_lands_in_its_physical_pages() {
+        use crate::xcrdapi::{execute, Request};
+        let _serial = serial();
+        unsafe {
+            // three pages: the first two viewed at a reservation, the third not viewed at all
+            let base =
+                XMemVirtualAlloc(std::ptr::null_mut(), 2 * PHYSICAL_PAGE, MEM_RESERVE, 3, RW);
+            assert!(!base.is_null());
+            let mut n = 3usize;
+            let mut pages = [0usize; 3];
+            assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+            assert_eq!(XMemMapPhysicalPages(base, 2, pages.as_ptr()), base);
+            let data: Vec<u8> = (0..PHYSICAL_PAGE as u32 * 2)
+                .map(|i| (i * 7 / 3) as u8)
+                .collect();
+            let packed = miniz_oxide::deflate::compress_to_vec_zlib(&data, 6);
+            let offset = 0x8000;
+            let r = Request {
+                options: 1 | 1 << 21 | 1 << 22, // zlib, page destination, memory source
+                destination: pages.as_mut_ptr().cast(),
+                page_offset: offset as u64,
+                destination_size: data.len() as u32,
+                source: packed.as_ptr().cast(),
+                offset: 0,
+                source_size: packed.len() as u32,
+                intermediate_size: 0,
+                tag: 0,
+                name: std::ptr::null(),
+            };
+            assert_eq!(execute(&r), Ok(()));
+            let seen = std::slice::from_raw_parts(base as *const u8, 2 * PHYSICAL_PAGE);
+            assert_eq!(&seen[offset..], &data[..2 * PHYSICAL_PAGE - offset]);
+            // the unviewed page got the rest once mapped
+            let third = (base as usize + PHYSICAL_PAGE) as *mut c_void;
+            assert_eq!(XMemMapPhysicalPages(third, 1, pages.as_ptr().add(2)), third);
+            let tail = std::slice::from_raw_parts(third as *const u8, offset);
+            assert_eq!(tail, &data[2 * PHYSICAL_PAGE - offset..]);
+            // a page number that is not allocated: refused
+            let mut bad = [pages[0], 0x1230, pages[2]];
+            let r = Request {
+                destination: bad.as_mut_ptr().cast(),
+                ..r
+            };
+            assert!(execute(&r).is_err());
+            XMemFreePhysicalPages(3, pages.as_ptr());
+        }
     }
 
     #[test]
