@@ -502,6 +502,7 @@ mod tests {
         ]]);
         b.present_planes(&[(scene, None), (ui, None)], None);
         b.present_planes(&[(scene, None)], None);
+        b.flush_dumps();
         let read = |n: u32| {
             let path = dir.join(format!("frame_{n:05}.png"));
             let file = std::fs::File::open(path).unwrap();

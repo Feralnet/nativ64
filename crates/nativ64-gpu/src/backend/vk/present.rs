@@ -133,6 +133,119 @@ pub fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> std::io::Result<()
     writer.write_image_data(rgba).map_err(std::io::Error::other)
 }
 
+/// One queued dump: the frame number (taken at the dump, not at the writing), the directory and
+/// the images to write (`frame_N.png`, `frame_N_pI.png`), in order.
+struct DumpJob {
+    frame: u64,
+    dir: std::path::PathBuf,
+    items: Vec<(Readback, String)>,
+}
+
+enum DumpMsg {
+    Job(DumpJob),
+    /// Answered once every job queued before it is on disk.
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+/// Convert, downscale, hash, log and write one dumped image (the old `write_dump`, on the dump
+/// thread): same log line, same file name, same hash of the read-back bytes.
+fn write_dump_image(frame: u64, dir: &Path, suffix: &str, rb: &Readback) {
+    let Some(mut rgba) = rgba8(rb) else {
+        log_once(format!("the dump does not convert {:?}", rb.format));
+        return;
+    };
+    force_opaque(&mut rgba, suffix);
+    let (rgba, w, h) = downscale(rgba, rb.width, rb.height, 1080);
+    eprintln!(
+        "dump frame {frame}{suffix}: {:?} {}x{} hash {:016x}",
+        rb.format,
+        rb.width,
+        rb.height,
+        hash64(&rb.bytes)
+    );
+    let path = dir.join(format!("frame_{frame:05}{suffix}.png"));
+    if let Err(e) = write_png(&path, w, h, &rgba) {
+        log_once(format!("cannot write {}: {e}", path.display()));
+    }
+}
+
+/// One background thread writing the dumps: a bounded queue of `capacity` dumps, fed without
+/// blocking (a full queue skips the dump and counts it), flushed where a dump must be complete
+/// before the caller goes on.
+pub struct DumpWriter {
+    tx: std::sync::mpsc::SyncSender<DumpMsg>,
+    skipped: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl DumpWriter {
+    /// A writer with its own thread and a queue of `capacity` dumps.
+    pub fn spawn(capacity: usize) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel(capacity);
+        let skipped = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        std::thread::Builder::new()
+            .name("nativ64-dump".into())
+            .spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        DumpMsg::Job(job) => {
+                            for (rb, suffix) in &job.items {
+                                write_dump_image(job.frame, &job.dir, suffix, rb);
+                            }
+                        }
+                        DumpMsg::Flush(reply) => {
+                            let _ = reply.send(());
+                        }
+                    }
+                }
+            })
+            .expect("the dump thread");
+        Self { tx, skipped }
+    }
+
+    /// A writer over an existing channel (tests).
+    #[cfg(test)]
+    fn from_sender(tx: std::sync::mpsc::SyncSender<DumpMsg>) -> Self {
+        Self {
+            tx,
+            skipped: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+
+    /// Queue one dump; false (and counted) when the queue already holds its capacity.
+    pub fn submit(
+        &self,
+        frame: u64,
+        dir: std::path::PathBuf,
+        items: Vec<(Readback, String)>,
+    ) -> bool {
+        match self
+            .tx
+            .try_send(DumpMsg::Job(DumpJob { frame, dir, items }))
+        {
+            Ok(()) => true,
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                let n = self.skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                eprintln!("dump frame {frame} skipped: the dump queue is full ({n} skipped)");
+                false
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
+        }
+    }
+
+    /// Wait until every queued dump is written.
+    pub fn flush(&self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if self.tx.send(DumpMsg::Flush(tx)).is_ok() {
+            let _ = rx.recv();
+        }
+    }
+
+    /// The dumps skipped because the queue was full.
+    pub fn skipped(&self) -> u64 {
+        self.skipped.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// Set once a present came more than `NATIV64_DUMP_AFTER_SLOW=<ms>` after the previous one: from
 /// then on every frame is dumped (frame numbers drift between runs, a stall marks a scene load).
 static SLOW_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -340,9 +453,20 @@ impl<'g> VkBackend<'g> {
         };
         if let Some(dir) = self.dump.clone().filter(|_| dump_wanted(self.frames)) {
             let t = super::profile::start();
+            // The readbacks stay here (they wait for the GPU); the converting, hashing and
+            // PNG writing go to the dump thread as one job, skipped when its queue is full.
+            let mut items: Vec<(Readback, String)> = Vec::new();
             match composed {
-                Some(_) => self.dump_image(image, w, h, source_format, &dir),
-                None => self.dump_frame(resource, &dir),
+                Some(_) => {
+                    if let Some(rb) = self.read_back_image(image, w, h, 4, source_format) {
+                        items.push((rb, String::new()));
+                    }
+                }
+                None => {
+                    if let Some(rb) = self.read_back(resource) {
+                        items.push((rb, String::new()));
+                    }
+                }
             }
             // Every plane on its own too (`frame_N_p0.png` is the 3D scene, `_p1` the UI).
             for (i, &(res, rect)) in planes.iter().enumerate() {
@@ -351,13 +475,16 @@ impl<'g> VkBackend<'g> {
                         "dump frame {} plane {i} res {res:#x} rect {rect:?}",
                         self.frames
                     );
-                    self.write_dump(&rb, &dir, &format!("_p{i}"));
+                    items.push((rb, format!("_p{i}")));
                 } else {
                     eprintln!(
                         "dump frame {} plane {i} res {res:#x}: no colour image",
                         self.frames
                     );
                 }
+            }
+            if !items.is_empty() {
+                self.submit_dump(&dir, items);
             }
             super::profile::stop(super::profile::Phase::Dump, t);
         }
@@ -475,38 +602,19 @@ impl<'g> VkBackend<'g> {
         Some(sc)
     }
 
-    fn dump_frame(&mut self, resource: usize, dir: &Path) {
-        let Some(rb) = self.read_back(resource) else {
-            return;
-        };
-        self.write_dump(&rb, dir, "");
+    /// Queue a whole dump (the frame and its planes) for the background writer, numbered at the
+    /// dump: when the queue is full the dump is skipped and counted, never blocking the present.
+    pub(super) fn submit_dump(&mut self, dir: &Path, items: Vec<(Readback, String)>) {
+        let w = self
+            .dump_writer
+            .get_or_insert_with(|| DumpWriter::spawn(2));
+        w.submit(self.frames, dir.to_path_buf(), items);
     }
 
-    /// Dumps the composed image (4 bytes per pixel).
-    fn dump_image(&mut self, image: vk::Image, w: u32, h: u32, format: vk::Format, dir: &Path) {
-        if let Some(rb) = self.read_back_image(image, w, h, 4, format) {
-            self.write_dump(&rb, dir, "");
-        }
-    }
-
-    pub(super) fn write_dump(&self, rb: &Readback, dir: &Path, suffix: &str) {
-        let Some(mut rgba) = rgba8(rb) else {
-            log_once(format!("the dump does not convert {:?}", rb.format));
-            return;
-        };
-        force_opaque(&mut rgba, suffix);
-        let (rgba, w, h) = downscale(rgba, rb.width, rb.height, 1080);
-        eprintln!(
-            "dump frame {}{suffix}: {:?} {}x{} hash {:016x}",
-            self.frames,
-            rb.format,
-            rb.width,
-            rb.height,
-            hash64(&rb.bytes)
-        );
-        let path = dir.join(format!("frame_{:05}{suffix}.png", self.frames));
-        if let Err(e) = write_png(&path, w, h, &rgba) {
-            log_once(format!("cannot write {}: {e}", path.display()));
+    /// Wait until every queued dump is on disk (a capture, a replay, the end of a run).
+    pub fn flush_dumps(&mut self) {
+        if let Some(w) = &self.dump_writer {
+            w.flush();
         }
     }
 }
@@ -587,6 +695,80 @@ mod tests {
             bytes: vec![7, 9],
         };
         assert_eq!(rgba8(&rb).unwrap(), [7, 7, 7, 255, 9, 9, 9, 255]);
+    }
+
+    fn rgba_rb() -> Readback {
+        Readback {
+            width: 2,
+            height: 1,
+            format: vk::Format::R8G8B8A8_UNORM,
+            bytes: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        }
+    }
+
+    #[test]
+    fn a_full_queue_skips_the_dump_and_counts_it_without_blocking() {
+        let (tx, _rx) = std::sync::mpsc::sync_channel(2);
+        let w = DumpWriter::from_sender(tx);
+        let dir = std::env::temp_dir();
+        assert!(w.submit(1, dir.clone(), vec![(rgba_rb(), String::new())]));
+        assert!(w.submit(2, dir.clone(), vec![(rgba_rb(), "_p0".into())]));
+        let t = std::time::Instant::now();
+        assert!(!w.submit(3, dir, vec![(rgba_rb(), String::new())]));
+        assert!(t.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(w.skipped(), 1);
+    }
+
+    #[test]
+    fn a_slow_writer_does_not_delay_the_submitter() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<DumpMsg>(2);
+        let w = DumpWriter::from_sender(tx);
+        std::thread::spawn(move || {
+            while let Ok(msg) = rx.recv() {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                if let DumpMsg::Flush(reply) = msg {
+                    let _ = reply.send(());
+                }
+            }
+        });
+        let dir = std::env::temp_dir();
+        let t = std::time::Instant::now();
+        assert!(w.submit(1, dir.clone(), vec![(rgba_rb(), String::new())]));
+        assert!(w.submit(2, dir.clone(), vec![(rgba_rb(), String::new())]));
+        assert!(!w.submit(3, dir, vec![(rgba_rb(), String::new())]));
+        assert!(
+            t.elapsed() < std::time::Duration::from_millis(250),
+            "submitting blocked on the slow writer"
+        );
+    }
+
+    #[test]
+    fn flush_writes_every_queued_dump_under_its_name() {
+        let w = DumpWriter::spawn(2);
+        let dir = std::env::temp_dir().join(format!("nativ64-dump-writer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(w.submit(7, dir.clone(), vec![(rgba_rb(), String::new())]));
+        assert!(w.submit(8, dir.clone(), vec![(rgba_rb(), "_p1".into())]));
+        w.flush();
+        assert!(dir.join("frame_00007.png").exists());
+        assert!(dir.join("frame_00008_p1.png").exists());
+        assert_eq!(w.skipped(), 0);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn the_dump_name_and_hash_are_unchanged() {
+        let dir = std::env::temp_dir().join(format!("nativ64-dump-name-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rb = Readback {
+            format: vk::Format::B8G8R8A8_UNORM,
+            ..rgba_rb()
+        };
+        write_dump_image(42, &dir, "_p0", &rb);
+        assert!(dir.join("frame_00042_p0.png").exists());
+        // The hash is of the read-back bytes, not of the converted pixels.
+        assert_ne!(hash64(&rb.bytes), hash64(&rgba8(&rb).unwrap()));
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

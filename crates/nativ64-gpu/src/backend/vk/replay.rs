@@ -369,6 +369,8 @@ pub struct VkBackend<'g> {
     logged: HashSet<Discriminant<Command>>,
     pub(super) swapchains: HashMap<usize, Option<super::Swapchain<'g>>>,
     pub(super) dump: Option<std::path::PathBuf>,
+    /// The background thread writing the dumps (a queue of two), made at the first dump.
+    pub(super) dump_writer: Option<super::present::DumpWriter>,
     pub(super) frames: u64,
     /// `NATIV64_GPU_TIMES`: the timestamps of the dispatches.
     pub(super) times: Option<super::gputime::GpuTimes>,
@@ -612,6 +614,7 @@ impl<'g> VkBackend<'g> {
             logged: HashSet::default(),
             swapchains: HashMap::default(),
             dump: None,
+            dump_writer: None,
             frames: 0,
             line_prev: None,
             times: super::gputime::GpuTimes::from_env(gpu),
@@ -3463,6 +3466,7 @@ pub(super) mod tests {
         }]]);
         b.present(res, None, None);
         b.present(res, Some([0, 0, 2, 2]), None);
+        b.flush_dumps();
         assert_eq!(b.frames(), 2);
         let file = std::fs::File::open(dir.join("frame_00001.png")).unwrap();
         let mut reader = png::Decoder::new(std::io::BufReader::new(file))

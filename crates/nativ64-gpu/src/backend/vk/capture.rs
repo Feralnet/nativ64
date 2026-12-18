@@ -652,6 +652,7 @@ impl VkBackend<'_> {
                 live_dir.display()
             ),
             Ok(()) => {
+                let mut items = Vec::new();
                 for (i, &(res, rect)) in planes.iter().enumerate() {
                     match self.read_back(res) {
                         Some(rb) => {
@@ -662,13 +663,18 @@ impl VkBackend<'_> {
                                 rb.height,
                                 super::present::hash64(&rb.bytes)
                             ));
-                            self.write_dump(&rb, &live_dir, &format!("_p{i}"));
+                            items.push((rb, format!("_p{i}")));
                         }
                         None => text.push_str(&format!(
                             "plane {i} res {res:#x} rect {rect:?}: no colour image\n"
                         )),
                     }
                 }
+                // A capture's dumps are complete before the caller goes on.
+                if !items.is_empty() {
+                    self.submit_dump(&live_dir, items);
+                }
+                self.flush_dumps();
             }
         }
         text.push_str(&format!(

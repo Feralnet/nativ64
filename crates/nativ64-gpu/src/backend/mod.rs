@@ -24,6 +24,8 @@ pub trait Backend: Send {
     /// Show the `PresentX` planes (a resource of ours, as a pointer, and the source rectangle
     /// when given, each) after the earlier submissions: plane 1 over plane 0.
     fn present(&mut self, planes: &[(usize, Option<Rect>)]);
+    /// Wait until every queued frame dump is on disk (the end of a run).
+    fn flush_dumps(&mut self) {}
 }
 
 /// Counts and completes at once.
@@ -90,6 +92,9 @@ impl Backend for VulkanBackend {
         vk::skiptally::present();
         self.0.present_planes(planes, window);
     }
+    fn flush_dumps(&mut self) {
+        self.0.flush_dumps();
+    }
 }
 
 /// The chosen backend, with whether the choice may still change (null only for lack of a
@@ -113,6 +118,10 @@ pub(crate) fn save_at_exit(gpu: &'static vk::Gpu) {
     fn save_once() {
         static DONE: std::sync::Once = std::sync::Once::new();
         DONE.call_once(|| {
+            // The end of a run: the queued dumps are on disk before the process exits.
+            if let Some((b, _)) = lock(&CURRENT).as_mut() {
+                b.flush_dumps();
+            }
             if let Some(gpu) = GPU.get() {
                 gpu.save_pipeline_cache();
             }
