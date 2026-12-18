@@ -692,8 +692,8 @@ impl<'g> VkBackend<'g> {
         let t = super::profile::exec_timer(super::profile::Exec::PlacedNs);
         let changed = self.draw.mem.changed().to_vec();
         self.drop_placed_over(&changed);
-        let written = std::mem::take(&mut self.gpu_written);
-        self.invalidate_over(&written);
+        super::watch::gpu_writes(&self.gpu_written);
+        self.gpu_written.clear();
         drop(t);
         self.tex.submission += 1;
         #[cfg(test)]

@@ -328,6 +328,53 @@ pub(super) fn is_watched(range: (usize, usize)) -> bool {
     with(|w| w.covered(start, end)).unwrap_or(false)
 }
 
+/// Adjacent writes within a page have the same readers. Store their union once.
+fn gpu_ranges(writes: &[super::readback::Written]) -> Vec<(usize, usize)> {
+    let mut ranges: Vec<_> = writes
+        .iter()
+        .map(|r| {
+            // Include pitch gaps conservatively, just as a CPU write dirties a page.
+            let last = r.pitch.saturating_mul(r.rows.saturating_sub(1));
+            let end = r.address.saturating_add(last).saturating_add(r.len);
+            (r.address & !(PAGE - 1), end)
+        })
+        .collect();
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, prev| {
+        if next.0 <= prev.1 {
+            prev.1 = prev.1.max(next.1);
+            true
+        } else {
+            false
+        }
+    });
+    ranges
+}
+
+/// Imported GPU writes bypass CPU write protection. Publish them before the next
+/// execute, once per batch instead of checking every resident image against each
+/// copy. Each texture (including an alias) consumes the log on its next look.
+/// Unwatched memory is hashed anyway, and new registrations start dirty.
+pub(super) fn gpu_writes(writes: &[super::readback::Written]) {
+    if writes.is_empty() {
+        return;
+    }
+    let ranges = gpu_ranges(writes);
+    let _ = with(|w| {
+        w.epoch += 1;
+        for (start, end) in ranges {
+            if w.runs
+                .range(..end)
+                .next_back()
+                .is_some_and(|(_, &to)| to > start)
+            {
+                w.log.push((w.epoch, start, end));
+            }
+        }
+        w.trim_log();
+    });
+}
+
 /// Whether a page of `range` was written since this `cursor` last looked (a write by the
 /// process or by the kernel on its behalf), then moves the cursor. The first look of a cursor
 /// says written. Pool pages the range shares with other views (`xmem::alias_views`) are
@@ -447,6 +494,46 @@ mod tests {
         }
         println!("skipped: no write watch");
         true
+    }
+
+    #[test]
+    fn repeated_buffer_writes_cost_one_log_entry_per_page() {
+        use super::super::readback::Written;
+        let mut writes = vec![Written::range(PAGE + 4, 4); 5000];
+        writes.push(Written::range(PAGE + 32, 16));
+        writes.push(Written::range(3 * PAGE, 8));
+        assert_eq!(
+            gpu_ranges(&writes),
+            [(PAGE, PAGE + 48), (3 * PAGE, 3 * PAGE + 8)]
+        );
+    }
+
+    #[test]
+    fn gpu_writes_reach_each_cursor_without_invalidating_other_pages() {
+        use super::super::readback::Written;
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let a = map(4);
+        if unavailable((a, a + 4 * PAGE)) {
+            unmap(a, 4);
+            return;
+        }
+        let first = (a, a + PAGE);
+        let last = (a + 3 * PAGE, a + 4 * PAGE);
+        let (mut c, mut other) = (Cursor::default(), Cursor::default());
+        assert_eq!(written(first, &mut c), Some(true));
+        assert_eq!(written(last, &mut other), Some(true));
+        let mut delayed = other;
+        gpu_writes(&[Written {
+            address: a + PAGE,
+            len: 4,
+            pitch: PAGE,
+            rows: 3,
+        }]);
+        assert_eq!(written(first, &mut c), Some(false));
+        assert_eq!(written(last, &mut other), Some(true));
+        assert_eq!(written(last, &mut other), Some(false));
+        assert_eq!(written(last, &mut delayed), Some(true));
+        unmap(a, 4);
     }
 
     #[test]
