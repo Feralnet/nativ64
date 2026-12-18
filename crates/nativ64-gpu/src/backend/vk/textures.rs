@@ -140,6 +140,8 @@ pub(super) struct TexState {
     extras_at: Option<(u64, u64)>,
     /// The staging cap stopped an upload of the last round: the next sync pass resumes it.
     extras_left: bool,
+    /// Every extra still marked NEVER has the same last whole-heap use.
+    extras_held: u64,
     /// By pipeline serial: what its shaders read of the resource heap.
     pub(super) reads: HashMap<u64, super::pipeline::HeapReads>,
     /// By registry index: the view its descriptor holds (null: the hole).
@@ -1320,6 +1322,19 @@ impl<'g> VkBackend<'g> {
         }
     }
 
+    fn add_placed(&mut self, key: PlacedKey, t: &TitleImage) {
+        debug_assert!(!self.placed.contains_key(&key));
+        self.stats.placed += 1;
+        self.stats.placed_bytes += t.size;
+    }
+
+    fn remove_placed(&mut self, key: PlacedKey) -> Option<TitleImage> {
+        let t = self.placed.remove(&key)??;
+        self.stats.placed -= 1;
+        self.stats.placed_bytes -= t.size;
+        Some(t)
+    }
+
     /// The image of a placed view, made at its first use; None when it has none.
     fn placed_image(&mut self, d: &Device, cb: vk::CommandBuffer, key: PlacedKey) -> bool {
         let (submission, frames) = (self.tex.submission, self.frames);
@@ -1332,6 +1347,7 @@ impl<'g> VkBackend<'g> {
         let desc = placed_desc(&key.1);
         let made = self.make_image(d, cb, desc, key.0);
         if let Some(t) = &made {
+            self.add_placed(key, t);
             let _t = profile::exec_timer(Exec::OverlapNs);
             let size = t.layout.as_ref().map_or(1, |l| l.size);
             let (a, b) = (key.0, key.0.saturating_add(size));
@@ -1422,12 +1438,7 @@ impl<'g> VkBackend<'g> {
     /// A whole-heap shader of this submission can sample any image in its descriptors: the
     /// extras are marked used by it, so that none is destroyed while its draws are recorded.
     pub(super) fn hold_extras(&mut self) {
-        let now = self.tex.submission;
-        for t in self.images.values_mut().chain(self.placed.values_mut()) {
-            if let Some(t) = t.as_mut().filter(|t| t.frame == NEVER) {
-                t.touched = now;
-            }
-        }
+        self.tex.extras_held = self.tex.submission;
     }
 
     /// The host-owned images used neither by the current submission nor by an earlier one of
@@ -1435,20 +1446,29 @@ impl<'g> VkBackend<'g> {
     /// room, those no table named first, then the least recently used.
     pub(super) fn eviction_order(&self) -> Vec<Victim> {
         let (now, frame) = (self.tex.submission, self.frames);
+        // An extra becomes an ordinary image as soon as a table touches it and sets
+        // both frame and touched. Only consult the shared stamp while it is an extra.
+        let touched = |t: &TitleImage| {
+            if t.frame == NEVER {
+                self.tex.extras_held
+            } else {
+                t.touched
+            }
+        };
         let free = |t: &TitleImage| {
             !t.gpu_owned
-                && t.touched < now
-                && (t.frame != frame || now - t.touched > FRAME_SUBMISSIONS)
+                && touched(t) < now
+                && (t.frame != frame || now - touched(t) > FRAME_SUBMISSIONS)
         };
         let mut v: Vec<((bool, u64), Victim)> = Vec::new();
         for (res, t) in &self.images {
             if let Some(t) = t.as_ref().filter(|t| free(t)) {
-                v.push(((t.frame != NEVER, t.touched), Victim::Image(*res)));
+                v.push(((t.frame != NEVER, touched(t)), Victim::Image(*res)));
             }
         }
         for (key, t) in &self.placed {
             if let Some(t) = t.as_ref().filter(|t| free(t)) {
-                v.push(((t.frame != NEVER, t.touched), Victim::Placed(*key)));
+                v.push(((t.frame != NEVER, touched(t)), Victim::Placed(*key)));
             }
         }
         v.sort_by_key(|(order, _)| *order);
@@ -1473,7 +1493,7 @@ impl<'g> VkBackend<'g> {
                 self.tex.rewrite_res(res);
             }
             Victim::Placed(key) => {
-                if let Some(Some(t)) = self.placed.remove(&key) {
+                if let Some(t) = self.remove_placed(key) {
                     profile::exec_add(Exec::EvictBytes, t.size);
                     self.note_evicted(t.address);
                     // SAFETY: as above.
@@ -1510,7 +1530,7 @@ impl<'g> VkBackend<'g> {
             })
             .collect();
         for key in gone {
-            if let Some(Some(t)) = self.placed.remove(&key) {
+            if let Some(t) = self.remove_placed(key) {
                 // SAFETY: the GPU is idle between submissions.
                 unsafe { self.destroy(t) };
             }
@@ -1755,17 +1775,6 @@ impl<'g> VkBackend<'g> {
         }
     }
 
-    /// The device memory the images hold, host-owned and not: what `trim` compares to the
-    /// budget.
-    fn image_bytes(&self) -> u64 {
-        self.images
-            .values()
-            .chain(self.placed.values())
-            .flatten()
-            .map(|t| t.size)
-            .sum()
-    }
-
     /// Frees the least recently used host images that this submission does not read until
     /// images and pooled indirect scratch fit the budget (`Gpu::image_budget`).
     fn trim(&mut self) {
@@ -1773,7 +1782,7 @@ impl<'g> VkBackend<'g> {
         let budget = self.trim_budget.unwrap_or_else(|| self.gpu.image_budget());
         #[cfg(not(test))]
         let budget = self.gpu.image_budget();
-        let mut live = self.image_bytes().saturating_add(self.scratch_bytes());
+        let mut live = self.image_live.saturating_add(self.scratch_bytes());
         if live <= budget {
             return;
         }
@@ -1888,6 +1897,7 @@ impl<'g> VkBackend<'g> {
                             let Some(t) = made else {
                                 continue;
                             };
+                            self.add_placed(key, &t);
                             if let Some(v) = self.tex.by_placed.get(&key) {
                                 self.tex.rewrite.extend(v.iter().copied());
                             }
@@ -3343,12 +3353,23 @@ pub(super) mod tests {
         sampler(1, t + 0x40);
         b.execute(&[textured_draw(pipe, rtv(target), t)]);
         assert_eq!(b.placed.values().flatten().count(), 1);
+        assert_eq!(b.stats.placed, 1);
+        assert_eq!(
+            b.stats.placed_bytes,
+            b.placed.values().flatten().next().unwrap().size
+        );
         // a range elsewhere leaves it
         b.drop_placed_over(&[(green as usize + (1 << 30), 4096)]);
         assert_eq!(b.placed.values().flatten().count(), 1);
         // memory under it changed: the image goes, and the descriptor is written again
         b.drop_placed_over(&[(green as usize + 16, 16)]);
         assert_eq!(b.placed.values().flatten().count(), 0);
+        b.refresh_stats();
+        assert_eq!((b.stats.placed, b.stats.placed_bytes), (0, 0));
+        assert_eq!(
+            b.stats.image_bytes,
+            b.images.values().flatten().map(|t| t.size).sum::<u64>()
+        );
         assert!(!b.tex.rewrite.is_empty());
     }
 
@@ -3514,6 +3535,16 @@ pub(super) mod tests {
         // while a whole-heap shader's draws are recorded, none of them goes
         b.tex.submission += 1;
         b.hold_extras();
+        let remarked = b
+            .images
+            .values()
+            .flatten()
+            .filter(|t| t.frame == NEVER && t.touched == b.tex.submission)
+            .count();
+        assert_eq!(
+            remarked, 0,
+            "holding the heap should touch no individual image"
+        );
         assert!(b.eviction_order().iter().all(|v| match v {
             Victim::Image(r) => b.images[r].as_ref().unwrap().frame != NEVER,
             Victim::Placed(_) => true,

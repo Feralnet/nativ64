@@ -392,6 +392,8 @@ pub struct VkBackend<'g> {
     line_prev: Option<(std::time::Instant, u64, u64, u64)>,
     /// Device bytes of the images alive (`images` and `placed`), kept up to date.
     pub(super) image_live: u64,
+    /// Successful allocations of title images still alive, including placed ones.
+    image_count: u64,
     /// The most live image and indirect scratch bytes may reach, read at each execute
     /// (`Gpu::image_budget`).
     alloc_budget: u64,
@@ -630,6 +632,7 @@ impl<'g> VkBackend<'g> {
             evicted_at: HashSet::default(),
             mem_report: None,
             image_live: 0,
+            image_count: 0,
             alloc_budget: u64::MAX,
             hard_budget: u64::MAX,
             extra: false,
@@ -1254,6 +1257,7 @@ impl<'g> VkBackend<'g> {
                 }
             };
             self.image_live += req.size;
+            self.image_count += 1;
             Some(TitleImage {
                 image,
                 memory,
@@ -1364,22 +1368,11 @@ impl<'g> VkBackend<'g> {
         s
     }
 
-    /// The counters of the images alive, from the maps.
+    /// Placed images are counted separately at insertion/removal. Twins increase the
+    /// size of their parent and image_live together, without adding another image.
     pub(super) fn refresh_stats(&mut self) {
-        let (n, bytes) = self
-            .images
-            .values()
-            .flatten()
-            .fold((0, 0), |(n, b), t| (n + 1, b + t.size));
-        self.stats.images = n;
-        self.stats.image_bytes = bytes;
-        let (n, bytes) = self
-            .placed
-            .values()
-            .flatten()
-            .fold((0, 0), |(n, b), t| (n + 1, b + t.size));
-        self.stats.placed = n;
-        self.stats.placed_bytes = bytes;
+        self.stats.images = self.image_count - self.stats.placed;
+        self.stats.image_bytes = self.image_live - self.stats.placed_bytes;
     }
 
     /// Remembers that an image at `address` was evicted (upload counters); the set is
@@ -1524,6 +1517,7 @@ impl<'g> VkBackend<'g> {
             self.twins.live = self.twins.live.saturating_sub(1);
         }
         self.gpu.device.destroy_image(t.image, None);
+        self.image_count -= 1;
         self.image_live = self.image_live.saturating_sub(t.size);
         self.heap.free(&self.gpu.device, t.memory);
     }
