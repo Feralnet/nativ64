@@ -929,7 +929,6 @@ impl<'g> VkBackend<'g> {
             // the GPU's time, not ours
             let waited = super::device::submit_wait_ns();
             o.note_work(super::overlay::worked_ms(c0, waited));
-            o.probe_frame_done();
         }
     }
 

@@ -162,7 +162,7 @@ impl Overlay {
         }
     }
 
-    /// The frame's `execute` is over.
+    /// The frame was presented.
     pub(super) fn probe_frame_done(&mut self) {
         if let Some(p) = self.probe.as_mut() {
             p.frame_done();
@@ -197,6 +197,8 @@ impl Overlay {
     /// A frame was presented; `present_ms` is what the present call took on the CPU. The
     /// frame's CPU time is that plus the render thread's work since the last present.
     pub(super) fn note_present(&mut self, present_ms: f64) {
+        // a frame is everything executed between two presents, for the GPU time as well
+        self.probe_frame_done();
         self.cpu_ms = self.work_ms + present_ms;
         self.work_ms = 0.0;
         let now = std::time::Instant::now();
@@ -305,18 +307,15 @@ pub(super) fn span_ticks(t0: u64, t1: u64, mask: u64) -> u64 {
 /// `submit_once` calls spent waiting for their GPU fences: waiting for the GPU is not our
 /// thread's work, it is the GPU's time.
 pub(super) fn worked_ms(start: std::time::Instant, waited_ns: u64) -> f64 {
-    start
-        .elapsed()
-        .as_nanos()
-        .saturating_sub(waited_ns as u128) as f64
-        / 1e6
+    start.elapsed().as_nanos().saturating_sub(waited_ns as u128) as f64 / 1e6
 }
 
 /// How many probe slots (in-flight frames) the ring holds.
 const PROBE_SLOTS: usize = 8;
 /// Start/end timestamp pairs per slot: one per submission of the frame (a frame submits its
-/// texture sync in passes, then its draws). A submission past the cap is not stamped.
-const MAX_PAIRS: u32 = 64;
+/// texture sync in passes, then its draws, in each of its `execute` calls). A frame past the
+/// cap is not measured.
+const MAX_PAIRS: u32 = 1024;
 
 /// A frame whose submissions were recorded, not read back yet.
 struct Pending {
@@ -429,6 +428,8 @@ impl GpuProbe {
             self.pending.push_back(Pending { slot, pairs: 0 });
         }
         if self.pairs >= MAX_PAIRS {
+            // part of a frame would read as a whole one
+            self.abort();
             return;
         }
         let slot = self.cur.unwrap();
@@ -481,7 +482,7 @@ impl GpuProbe {
         self.skipped = true;
     }
 
-    /// The frame's `execute` is over: the next submission opens a new slot.
+    /// The frame was presented: the next submission opens a new slot.
     pub(super) fn frame_done(&mut self) {
         self.cur = None;
         self.pairs = 0;
@@ -516,8 +517,7 @@ impl GpuProbe {
             for i in 0..n {
                 ticks += span_ticks(t[2 * i], t[2 * i + 1], self.mask);
             }
-            self.accum
-                .push_back(Some(ticks as f64 * self.period / 1e6));
+            self.accum.push_back(Some(ticks as f64 * self.period / 1e6));
             self.pending.pop_front();
         }
     }
@@ -1294,7 +1294,9 @@ mod tests {
         let Some(g) = super::super::tests::gpu_or_skip() else {
             return;
         };
-        let Some(mut p) = GpuProbe::new(&g) else { return };
+        let Some(mut p) = GpuProbe::new(&g) else {
+            return;
+        };
         assert_eq!(p.take_frame_ms(), None, "nothing read yet");
         for _ in 0..2 {
             g.submit_once(|_d, cb| {
@@ -1305,7 +1307,9 @@ mod tests {
             p.frame_done();
             p.poll();
         }
-        let ms = p.take_frame_ms().expect("two frames were submitted and waited");
+        let ms = p
+            .take_frame_ms()
+            .expect("two frames were submitted and waited");
         assert!(ms >= 0.0);
         assert_eq!(p.take_frame_ms(), None, "taken");
         // a slot reused after the ring turned is still readable
@@ -1326,7 +1330,9 @@ mod tests {
         let Some(g) = super::super::tests::gpu_or_skip() else {
             return;
         };
-        let Some(mut p) = GpuProbe::new(&g) else { return };
+        let Some(mut p) = GpuProbe::new(&g) else {
+            return;
+        };
         // one frame, two submissions (a texture sync pass, then the draws), 60 ms of CPU
         // between them with the GPU idle
         g.submit_once(|_d, cb| {
@@ -1354,7 +1360,9 @@ mod tests {
         let Some(g) = super::super::tests::gpu_or_skip() else {
             return;
         };
-        let Some(mut p) = GpuProbe::new(&g) else { return };
+        let Some(mut p) = GpuProbe::new(&g) else {
+            return;
+        };
         let n = PROBE_SLOTS + 2;
         for _ in 0..n {
             g.submit_once(|_d, cb| {
@@ -1379,7 +1387,9 @@ mod tests {
         let Some(g) = super::super::tests::gpu_or_skip() else {
             return;
         };
-        let Some(mut p) = GpuProbe::new(&g) else { return };
+        let Some(mut p) = GpuProbe::new(&g) else {
+            return;
+        };
         for _ in 0..PROBE_SLOTS + 2 {
             g.submit_once(|_d, cb| {
                 p.begin(cb);
@@ -1402,7 +1412,9 @@ mod tests {
         let Some(g) = super::super::tests::gpu_or_skip() else {
             return;
         };
-        let Some(mut p) = GpuProbe::new(&g) else { return };
+        let Some(mut p) = GpuProbe::new(&g) else {
+            return;
+        };
         // a submission whose start was recorded but that failed: its end query was never
         // written, so the frame is aborted instead of blocking the front of the queue
         g.submit_once(|_d, cb| {
@@ -1424,7 +1436,10 @@ mod tests {
             p.pending.is_empty(),
             "the aborted frame did not block the queue"
         );
-        assert!(p.take_frame_ms().is_some(), "the later frames were measured");
+        assert!(
+            p.take_frame_ms().is_some(),
+            "the later frames were measured"
+        );
     }
 
     #[test]
@@ -1441,6 +1456,39 @@ mod tests {
             "{w} ms still counts the fence wait ({total_ms} ms elapsed)"
         );
         assert!(w > total_ms / 2.0 - 10.0, "{w} ms lost real work too");
+    }
+
+    #[test]
+    fn every_execute_of_a_frame_counts_until_its_present() {
+        let Some(g) = super::super::tests::gpu_or_skip() else {
+            return;
+        };
+        let mut o = Overlay::new();
+        o.attach_probe(&g);
+        if o.probe.is_none() {
+            return;
+        }
+        for _ in 0..3 {
+            g.submit_once(|_d, cb| {
+                o.probe_begin(cb);
+                o.probe_end(cb);
+            })
+            .unwrap();
+        }
+        let p = o.probe.as_ref().unwrap();
+        assert_eq!((p.pending.len(), p.pending[0].pairs), (1, 3), "one frame");
+        o.note_present(0.0);
+        g.submit_once(|_d, cb| {
+            o.probe_begin(cb);
+            o.probe_end(cb);
+        })
+        .unwrap();
+        let p = o.probe.as_ref().unwrap();
+        assert_eq!(
+            (p.pending.len(), p.pending[1].pairs),
+            (2, 1),
+            "the next one"
+        );
     }
 
     #[test]
