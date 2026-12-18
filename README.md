@@ -92,6 +92,8 @@ respond to input. State on 2026-12-17, ray tracing off:
   every surface a colour cast; the translator no longer emits these calls.
 - **No more square tiles in the sky.** A compute program exchanged data between two halves of a
   wave with nothing ordering them on cards with 32-lane subgroups.
+- **Streamed textures arrive.** Thousands of streaming reads whose destination is a list of
+  physical pages were refused, so the GPU sampled stale memory; they are now written.
 - **What is still wrong**, and being worked on: some skinned meshes and objects missing,
   coloured light blobs, temporal trails, some materials drawn black. Interiors are nearly black
   without ray tracing, which supplies their indirect light.
@@ -111,7 +113,7 @@ How it is built:
   snapshot; [refresh the map](docs/import-map.md#readme-chart) for current coverage.
 - **GPU layer.** `nativ64-gpu` implements the console's Direct3D 12 interface as recorded
   commands replayed on **Vulkan 1.3** (own backend, no vkd3d), with a Wayland swapchain
-  ([`docs/gpu.md`](docs/gpu.md)); its test suite is at **1,461 passing, 0 failing**.
+  ([`docs/gpu.md`](docs/gpu.md)); its test suite is at **1,477 passing, 0 failing**.
 - **Own shader translator.** RDNA2 (GFX10) programs become SPIR-V, including compute, mesh,
   pixel and vertex stages. At `874ad9bf` (subgroup 32), **18,815 of 19,101 programs (98.5%)**
   translate and pass `spirv-val`: **2,598 of 2,734 compute, 6,627 of 6,685 mesh, 8,430 of
