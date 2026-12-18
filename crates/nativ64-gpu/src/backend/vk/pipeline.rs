@@ -953,6 +953,9 @@ pub struct Pipelines<'g> {
     /// drain and eviction, so `evict` skips its full scan when the budgets already fit.
     resident_words: usize,
     resident_count: usize,
+    /// `done_through` of the last over-budget scan that found nothing eligible: until it
+    /// moves, no entry can have become eligible, so the scan is skipped.
+    known_empty_at: Option<u64>,
     /// Translation budget of one execute (`None`: unbounded), and the translation time spent
     /// by `get` since the last `prefetch` started.
     budget: Option<Duration>,
@@ -981,6 +984,7 @@ impl<'g> Pipelines<'g> {
             evicted: HashSet::default(),
             resident_words: 0,
             resident_count: 0,
+            known_empty_at: None,
             // `NATIV64_ASYNC_COMPILE=0` compiles everything on the replay thread: nothing
             // is deferred, whatever the translation time
             budget: translate_budget().filter(|_| async_words() != usize::MAX),
@@ -1413,12 +1417,23 @@ impl<'g> Pipelines<'g> {
     /// the key of the lookup being served: it is never evicted by its own call.
     fn evict(&mut self, protect: Option<&Key>) {
         loop {
-            let Some((keys, resident)) =
-                evict_scan(&self.map, protect, self.resident_words, self.resident_count)
-            else {
-                return;
-            };
             let done = self.gpu.done_through();
+            let rows = match evict_scan(
+                &self.map,
+                protect,
+                self.resident_words,
+                self.resident_count,
+                done,
+                self.known_empty_at,
+            ) {
+                Scan::Rows(rows) => rows,
+                Scan::Fits | Scan::KnownEmpty => return,
+            };
+            let resident: Vec<(usize, u64, usize)> = rows
+                .iter()
+                .enumerate()
+                .map(|(i, &(_, last, w))| (i, last, w))
+                .collect();
             let picks = lru_evict(
                 &resident,
                 done,
@@ -1426,10 +1441,18 @@ impl<'g> Pipelines<'g> {
                 resident_count_budget(),
             );
             if picks.is_empty() {
+                // Nothing eligible at this `done_through`. Stamps only move forward and
+                // `done_through` only moves forward, and an entry is eligible exactly when
+                // `last_used < done`: so until `done_through` moves, no entry can have become
+                // eligible (the protected key was just stamped above `done` by its lookup).
+                self.known_empty_at = Some(done);
                 return;
             }
-            for &i in &picks {
-                let k = keys[i].clone();
+            self.known_empty_at = None;
+            // only the picked entries pay for a key clone
+            let keys: Vec<Key> = picks.iter().map(|&i| rows[i].0.clone()).collect();
+            drop(rows);
+            for k in keys {
                 let Some(e) = self.map.remove(&k) else {
                     continue;
                 };
@@ -1447,32 +1470,45 @@ impl<'g> Pipelines<'g> {
     }
 }
 
-/// The full scan of the resident map `evict` would do, or `None` when the residency
-/// counters already fit the budgets: nothing can be evicted, so no entry is visited.
-/// The scan itself is unchanged — same keys, same `(index, last_used, words)` rows.
-fn evict_scan(
-    map: &HashMap<Key, Entry>,
+/// What the eviction scan of the resident map found, or why it did not run.
+enum Scan<'a> {
+    /// The residency counters fit the budgets: nothing can be evicted, no entry is visited.
+    Fits,
+    /// A scan at this same `done_through` already found nothing eligible: no entry is
+    /// visited again until `done_through` moves.
+    KnownEmpty,
+    /// The resident rows `(key, last_used, words)`. Keys are borrowed, not cloned: only the
+    /// picked ones are cloned, by `evict`.
+    Rows(Vec<(&'a Key, u64, usize)>),
+}
+
+/// The scan of the resident map `evict` would do. Same rows as before; the keys are only
+/// borrowed so that entries that are not picked never pay for a clone.
+fn evict_scan<'a>(
+    map: &'a HashMap<Key, Entry>,
     protect: Option<&Key>,
     resident_words: usize,
     resident_count: usize,
-) -> Option<(Vec<Key>, Vec<(usize, u64, usize)>)> {
+    done: u64,
+    known_empty_at: Option<u64>,
+) -> Scan<'a> {
     if resident_words <= resident_words_budget() && resident_count <= resident_count_budget() {
-        return None;
+        return Scan::Fits;
+    }
+    if known_empty_at == Some(done) {
+        return Scan::KnownEmpty;
     }
     #[cfg(test)]
     TEST_EVICT_SCAN_ITEMS.fetch_add(map.len(), Ordering::Relaxed);
-    let mut keys: Vec<Key> = Vec::new();
-    let mut resident: Vec<(usize, u64, usize)> = Vec::new();
-    for (k, e) in map.iter() {
-        if Some(k) == protect {
-            continue;
-        }
-        if let Outcome::Built(b) = &e.outcome {
-            resident.push((keys.len(), e.last_used, b.words));
-            keys.push(k.clone());
-        }
-    }
-    Some((keys, resident))
+    let rows = map
+        .iter()
+        .filter(|(k, _)| Some(*k) != protect)
+        .filter_map(|(k, e)| match &e.outcome {
+            Outcome::Built(b) => Some((k, e.last_used, b.words)),
+            _ => None,
+        })
+        .collect();
+    Scan::Rows(rows)
 }
 
 /// Of the resident pipelines `(index, last_used, words)`, the indices to destroy to fit the
@@ -4210,7 +4246,10 @@ mod residency_tests {
         let words = 1000 * 1000;
         let before = TEST_EVICT_SCAN_ITEMS.load(Ordering::Relaxed);
         for _ in 0..10_000 {
-            assert!(evict_scan(&map, None, words, map.len()).is_none());
+            assert!(matches!(
+                evict_scan(&map, None, words, map.len(), 1, None),
+                Scan::Fits
+            ));
         }
         assert_eq!(
             TEST_EVICT_SCAN_ITEMS.load(Ordering::Relaxed),
@@ -4219,17 +4258,75 @@ mod residency_tests {
         );
         // over the word budget the scan runs and counts its items, with the same rows as before
         let over = resident_words_budget() + 1;
-        let (keys, resident) = evict_scan(&map, None, over, map.len()).unwrap();
-        assert_eq!(resident.len(), 1000);
-        assert_eq!(keys.len(), 1000);
+        let Scan::Rows(rows) = evict_scan(&map, None, over, map.len(), 1, None) else {
+            panic!("over the word budget: the scan must run")
+        };
+        assert_eq!(rows.len(), 1000);
         assert_eq!(
             TEST_EVICT_SCAN_ITEMS.load(Ordering::Relaxed),
             before + 1000
         );
         // the protected key is still excluded from the scan
         let protect = (0u64, false, Vec::new(), 32);
-        let (keys, resident) = evict_scan(&map, Some(&protect), over, map.len()).unwrap();
-        assert_eq!(resident.len(), 999);
-        assert!(!keys.contains(&protect));
+        let Scan::Rows(rows) = evict_scan(&map, Some(&protect), over, map.len(), 1, None) else {
+            panic!("over the word budget: the scan must run")
+        };
+        assert_eq!(rows.len(), 999);
+        assert!(!rows.iter().any(|&(k, _, _)| k == &protect));
+    }
+
+    #[test]
+    fn an_over_budget_map_with_nothing_eligible_is_scanned_once_per_done() {
+        // 2500 resident entries over the count budget, none eligible (last_used >= done):
+        // 10,000 lookups must trigger at most one scan.
+        let mut map: HashMap<Key, Entry> = HashMap::default();
+        for i in 0..2500u64 {
+            map.insert(
+                (i, false, Vec::new(), 32),
+                Entry {
+                    outcome: Outcome::Built(built_stub(10)),
+                    last_used: 10,
+                },
+            );
+        }
+        let over_count = map.len(); // 2500 > resident_count_budget()
+        let before = TEST_EVICT_SCAN_ITEMS.load(Ordering::Relaxed);
+        let mut known_empty_at = None;
+        for _ in 0..10_000 {
+            match evict_scan(&map, None, 0, over_count, 5, known_empty_at) {
+                Scan::Rows(rows) => {
+                    let resident: Vec<(usize, u64, usize)> = rows
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &(_, last, w))| (i, last, w))
+                        .collect();
+                    assert!(lru_evict(&resident, 5, usize::MAX, resident_count_budget()).is_empty());
+                    known_empty_at = Some(5);
+                }
+                Scan::KnownEmpty => {}
+                Scan::Fits => panic!("over the count budget: the scan must run"),
+            }
+        }
+        assert!(
+            TEST_EVICT_SCAN_ITEMS.load(Ordering::Relaxed) - before <= map.len(),
+            "done_through unchanged: at most one scan over 10,000 lookups"
+        );
+        // when done_through moves past the stamps, the entries become eligible and the scan
+        // runs again, evicting down to the count budget
+        let before = TEST_EVICT_SCAN_ITEMS.load(Ordering::Relaxed);
+        let Scan::Rows(rows) = evict_scan(&map, None, 0, over_count, 11, known_empty_at) else {
+            panic!("done moved: the scan must run again")
+        };
+        let resident: Vec<(usize, u64, usize)> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, &(_, last, w))| (i, last, w))
+            .collect();
+        let picks = lru_evict(&resident, 11, usize::MAX, resident_count_budget());
+        assert_eq!(picks.len(), 2500 - resident_count_budget());
+        assert_eq!(
+            TEST_EVICT_SCAN_ITEMS.load(Ordering::Relaxed),
+            before + map.len()
+        );
     }
 }
