@@ -138,6 +138,8 @@ pub(super) struct TexState {
     pub(super) sampled: HashMap<u32, u64>,
     /// The frame and submission of the last round of `fill_extras`.
     extras_at: Option<(u64, u64)>,
+    /// The staging cap stopped an upload of the last round: the next sync pass resumes it.
+    extras_left: bool,
     /// By pipeline serial: what its shaders read of the resource heap.
     pub(super) reads: HashMap<u64, super::pipeline::HeapReads>,
     /// By registry index: the view its descriptor holds (null: the hole).
@@ -1812,16 +1814,22 @@ impl<'g> VkBackend<'g> {
     /// Nothing is evicted for them, none is marked used (they are the first to go when a
     /// table names something else) and what the GPU can write is made too: an unordered or
     /// target view in a heap says nothing about a write. True when a copy was recorded.
+    ///
+    /// When the staging cap of a sync pass stops an upload, `extras_left` is set and the next
+    /// pass `resume`s the round: it uploads what the round made and makes nothing new (an image
+    /// made but never uploaded holds no texels of the title).
     pub(super) fn fill_extras(
         &mut self,
         d: &Device,
         cb: vk::CommandBuffer,
         indices: &[u32],
+        resume: bool,
     ) -> bool {
         let start = self.tex.staged;
         let mut uploaded = false;
         let mut done = HashSet::default();
         let mut done_placed = HashSet::default();
+        let more = std::mem::take(&mut self.tex.more);
         self.extra = true;
         self.extra_full = false;
         // The room is the device's, not the heap's: what the title writes the least and what is
@@ -1834,7 +1842,8 @@ impl<'g> VkBackend<'g> {
             if self.tex.wanted.contains(&i) {
                 continue;
             }
-            let room = !self.extra_full
+            let room = !resume
+                && !self.extra_full
                 && (super::restore::replay_mode() || self.tex.staged - start < EXTRA_UPLOAD);
             match self.tex.entries.get(i as usize) {
                 Some(&Entry::Texture { res, .. }) if done.insert(res) => {
@@ -1892,7 +1901,33 @@ impl<'g> VkBackend<'g> {
             }
         }
         self.extra = false;
+        self.tex.extras_left = self.tex.more;
+        self.tex.more |= more;
         uploaded
+    }
+
+    /// The `fill_extras` round of a sync pass when `guess` (what the whole-heap shaders may
+    /// read is made without their report): once a frame, and in the next passes of the same
+    /// sync while the staging cap leaves some of its uploads for later.
+    fn extras_round(&mut self, d: &Device, cb: vk::CommandBuffer, guess: bool) {
+        if !guess || self.tex.whole.is_empty() {
+            return;
+        }
+        let due = self
+            .tex
+            .extras_at
+            .is_none_or(|(f, s)| f != self.frames || self.tex.submission - s >= FRAME_SUBMISSIONS);
+        let resume = !due && self.tex.extras_left;
+        if due || resume {
+            if due {
+                self.tex.extras_at = Some((self.frames, self.tex.submission));
+            }
+            let indices = super::residency::heap_indices(&self.tex.whole);
+            if self.fill_extras(d, cb, &indices, resume) {
+                global_barrier(d, cb);
+            }
+        }
+        self.hold_extras();
     }
 
     /// Records the registry indices the whole-heap shaders of the last submission sampled
@@ -2032,23 +2067,10 @@ impl<'g> VkBackend<'g> {
             let _t = profile::exec_timer(Exec::EvictNs);
             self.trim();
         }
-        let due = self
-            .tex
-            .extras_at
-            .is_none_or(|(f, s)| f != self.frames || self.tex.submission - s >= FRAME_SUBMISSIONS);
         // Live, the GPU reports what the whole-heap shaders sample (`want_sampled`); a replay
         // sees one frame and has no later frame to report into, so it makes what they may read.
         let guess = super::restore::replay_mode() || !super::feedback::lazy_tex();
-        if guess && due && !self.tex.whole.is_empty() {
-            self.tex.extras_at = Some((self.frames, self.tex.submission));
-            let indices = super::residency::heap_indices(&self.tex.whole);
-            if self.fill_extras(d, cb, &indices) {
-                global_barrier(d, cb);
-            }
-        }
-        if guess && !self.tex.whole.is_empty() {
-            self.hold_extras();
-        }
+        self.extras_round(d, cb, guess);
         let _descr = profile::exec_timer(Exec::DescrNs);
         // 3. descriptors: the changed entries (image and sampler), then the image of the
         // indices whose image changed, and of those the draws read whose view is not the one
@@ -3474,7 +3496,7 @@ pub(super) mod tests {
             b.tex.submission += 1;
             b.frames += 1;
             b.tex.wanted.clear();
-            b.fill_extras(d, cb, &indices);
+            b.fill_extras(d, cb, &indices, false);
         })
         .unwrap();
         b.tex.ring.end_submission(&g);
@@ -3503,13 +3525,58 @@ pub(super) mod tests {
             b.tex.submission += 1;
             assert!(b.image(d, cb, missing).is_some());
             // and the next round does not take the room back
-            b.fill_extras(d, cb, &indices);
+            b.fill_extras(d, cb, &indices, false);
         })
         .unwrap();
         b.tex.ring.end_submission(&g);
         assert_eq!(b.stats.evictions, 1);
         assert_eq!(extras(&b), made - 1);
         assert!(b.images[&missing].is_some() && b.images[&all[0]].is_some());
+    }
+
+    #[test]
+    fn a_round_of_extras_cut_by_the_staging_cap_is_uploaded_in_the_next_passes() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let all: Vec<usize> = (0..3).map(|i| flat([i, 0, 0, 255])).collect();
+        let t = table();
+        for (k, &res) in all.iter().enumerate() {
+            srv(res, None, t + 0x20 * k as u64);
+        }
+        // an empty submission classifies the entries
+        let target = texture(16, 8, 28, TARGET);
+        b.execute(&[textured_draw(
+            sampling_pipeline(SAMPLING()),
+            rtv(target),
+            table(),
+        )]);
+        // the next submission's whole-heap shaders may read all three, synced as `execute`
+        // does: passes of one staged texture each, until none is left for later
+        b.tex.whole = vec![super::super::residency::Heap::new(t, 3)];
+        b.tex.wanted.clear();
+        b.tex.submission += 1;
+        b.frames += 1;
+        b.tex.cap = Some(1);
+        b.tex.capped = true;
+        let mut passes = 0;
+        loop {
+            passes += 1;
+            b.tex.staged = 0;
+            b.tex.more = false;
+            g.submit_once(|d, cb| b.extras_round(d, cb, true)).unwrap();
+            b.tex.ring.end_submission(&g);
+            if !b.tex.more || passes == 10 {
+                break;
+            }
+        }
+        b.tex.capped = false;
+        // every image made holds its texels: none is left as it was allocated
+        for &res in &all {
+            assert_eq!(uploads_of(&b, res), 1, "after {passes} passes");
+        }
+        assert_eq!(passes, 3);
+        assert!(!b.tex.extras_left);
     }
 
     #[test]
@@ -3530,7 +3597,7 @@ pub(super) mod tests {
             b.tex.submission += 1;
             b.frames += 1;
             b.tex.wanted.clear();
-            b.fill_extras(d, cb, &[index]);
+            b.fill_extras(d, cb, &[index], false);
         })
         .unwrap();
         b.tex.ring.end_submission(&g);
