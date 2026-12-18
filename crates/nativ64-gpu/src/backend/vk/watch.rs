@@ -731,6 +731,30 @@ mod tests {
     }
 
     #[test]
+    fn a_log_overflow_forces_a_rehash_for_older_cursors() {
+        use super::super::readback::Written;
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let pages = LOG_MAX + 2;
+        let a = map(pages);
+        let run = (a, a + pages * PAGE);
+        if unavailable(run) {
+            unmap(a, pages);
+            return;
+        }
+        let mut c = Cursor::default();
+        assert_eq!(written(run, &mut c), Some(true));
+        assert_eq!(written(run, &mut c), Some(false));
+        // More log entries than the log keeps: every older cursor loses its history.
+        let writes: Vec<Written> = (0..=LOG_MAX)
+            .map(|i| Written::range(a + i * PAGE + 8, 4))
+            .collect();
+        gpu_writes(&writes);
+        assert_eq!(written(run, &mut c), Some(true));
+        assert_eq!(written(run, &mut c), Some(false));
+        unmap(a, pages);
+    }
+
+    #[test]
     fn memory_mapped_again_is_watched_again() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let a = map(2);
