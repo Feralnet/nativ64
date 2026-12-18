@@ -104,9 +104,12 @@ pub(super) struct Overlay {
     /// The resolution drawn, and the one shown, of the last present.
     pub drawn: (u32, u32),
     pub shown: (u32, u32),
-    /// The CPU ms our render thread worked on the frame in progress (its `execute` calls).
+    /// The CPU ms our render thread worked on the frame in progress (its `execute` calls,
+    /// without the fence waits of the submissions).
     work_ms: f64,
-    /// What the last present call took on the CPU (added to `work_ms` at the present).
+    /// The CPU ms of the last frame: what our render thread really worked on it — its
+    /// `execute` calls minus the time the submissions waited for their GPU fences, plus the
+    /// present call.
     cpu_ms: f64,
     /// The per-frame GPU timestamp probe; None when the queue has no timestamps.
     probe: Option<GpuProbe>,
@@ -138,17 +141,31 @@ impl Overlay {
         self.probe = GpuProbe::new(gpu);
     }
 
-    /// At the first submission of a frame: reset a fresh probe slot and stamp its start.
+    /// At the start of a submission of the frame: stamp the start of its pair.
     pub(super) fn probe_begin(&mut self, cb: ash::vk::CommandBuffer) {
         if let Some(p) = self.probe.as_mut() {
             p.begin(cb);
         }
     }
 
-    /// At the last submission of a frame: stamp its end.
+    /// At the end of a submission of the frame: stamp the end of its pair.
     pub(super) fn probe_end(&mut self, cb: ash::vk::CommandBuffer) {
         if let Some(p) = self.probe.as_mut() {
             p.end(cb);
+        }
+    }
+
+    /// A submission of the frame failed after its start stamp: drop the frame's probe.
+    pub(super) fn probe_abort(&mut self) {
+        if let Some(p) = self.probe.as_mut() {
+            p.abort();
+        }
+    }
+
+    /// The frame's `execute` is over.
+    pub(super) fn probe_frame_done(&mut self) {
+        if let Some(p) = self.probe.as_mut() {
+            p.frame_done();
         }
     }
 
@@ -163,7 +180,8 @@ impl Overlay {
         }
     }
 
-    /// The CPU ms the render thread worked on the frame in progress (`execute` calls).
+    /// The CPU ms the render thread worked on the frame in progress (`execute` calls, without
+    /// the fence waits of the submissions — see `worked_ms`).
     pub(super) fn note_work(&mut self, ms: f64) {
         self.work_ms += ms;
     }
@@ -283,13 +301,36 @@ pub(super) fn span_ticks(t0: u64, t1: u64, mask: u64) -> u64 {
     t1.wrapping_sub(t0) & mask
 }
 
+/// The CPU ms the render thread worked since `start`, without the `waited_ns` its
+/// `submit_once` calls spent waiting for their GPU fences: waiting for the GPU is not our
+/// thread's work, it is the GPU's time.
+pub(super) fn worked_ms(start: std::time::Instant, waited_ns: u64) -> f64 {
+    start
+        .elapsed()
+        .as_nanos()
+        .saturating_sub(waited_ns as u128) as f64
+        / 1e6
+}
+
 /// How many probe slots (in-flight frames) the ring holds.
 const PROBE_SLOTS: usize = 8;
+/// Start/end timestamp pairs per slot: one per submission of the frame (a frame submits its
+/// texture sync in passes, then its draws). A submission past the cap is not stamped.
+const MAX_PAIRS: u32 = 64;
+
+/// A frame whose submissions were recorded, not read back yet.
+struct Pending {
+    slot: usize,
+    /// The pairs stamped in the slot so far (one per submission of the frame).
+    pairs: u32,
+}
 
 /// Per-frame GPU timestamps for the panel, only when the panel is on: a ring of query pools,
-/// two timestamps per frame — at the first and at the last submission of the frame. The
-/// results are read back without waiting for the GPU; a frame not finished yet is read at a
-/// later present.
+/// each holding a start/end pair per submission of a frame. The GPU time of a frame is the sum
+/// of the spans of its submissions, so a wait of the CPU between two submissions (the GPU
+/// idle) is not counted. The results are read back without waiting for the GPU; a frame not
+/// finished yet is read at a later present. A slot is never reused while it is pending: when
+/// the ring is full, `begin` polls first, and if it is still full the frame is not measured.
 pub(super) struct GpuProbe {
     d: ash::Device,
     /// Nanoseconds per timestamp tick, and the valid bits of a timestamp.
@@ -298,12 +339,18 @@ pub(super) struct GpuProbe {
     slots: Vec<ash::vk::QueryPool>,
     /// The next slot of the ring.
     next: usize,
-    /// The slots of the frames submitted, oldest first, not read back yet.
-    pending: VecDeque<usize>,
-    /// The ticks of the frames read back since the last `take_frame_ms`.
-    accum_ticks: u64,
-    /// How many frames were read back since the last `take_frame_ms`.
-    accum_frames: u64,
+    /// The frames submitted, oldest first, not read back yet; a slot appears at most once.
+    pending: VecDeque<Pending>,
+    /// The slot of the frame in progress, None between frames.
+    cur: Option<usize>,
+    /// The pairs stamped in `cur` so far, and whether the last one has its end stamp.
+    pairs: u32,
+    open: bool,
+    /// The frame in progress was skipped (ring full): no stamp, not measured.
+    skipped: bool,
+    /// The GPU ms of the frames read back since the last `take_frame_ms`, oldest first; a
+    /// None entry is a frame that was not measured.
+    accum: VecDeque<Option<f64>>,
 }
 
 impl GpuProbe {
@@ -320,7 +367,7 @@ impl GpuProbe {
                 gpu.device.create_query_pool(
                     &ash::vk::QueryPoolCreateInfo::default()
                         .query_type(ash::vk::QueryType::TIMESTAMP)
-                        .query_count(2),
+                        .query_count(2 * MAX_PAIRS),
                     None,
                 )
             }
@@ -334,51 +381,126 @@ impl GpuProbe {
             slots,
             next: 0,
             pending: VecDeque::new(),
-            accum_ticks: 0,
-            accum_frames: 0,
+            cur: None,
+            pairs: 0,
+            open: false,
+            skipped: false,
+            accum: VecDeque::new(),
         })
     }
 
-    /// At the first submission of a frame: reset a fresh slot and stamp its start.
+    /// A free slot of the ring: one that is neither in progress nor pending. When none is
+    /// free the pending frames are polled (without waiting); None when the ring is still full.
+    fn acquire(&mut self) -> Option<usize> {
+        for _ in 0..2 {
+            for _ in 0..self.slots.len() {
+                let s = self.next;
+                self.next = (self.next + 1) % self.slots.len();
+                if self.cur != Some(s) && !self.pending.iter().any(|p| p.slot == s) {
+                    return Some(s);
+                }
+            }
+            self.poll();
+        }
+        None
+    }
+
+    /// At the start of a submission of the frame: stamp the start of its pair, opening a slot
+    /// for the frame at its first submission.
     pub(super) fn begin(&mut self, cb: ash::vk::CommandBuffer) {
-        let slot = self.next;
-        self.next = (self.next + 1) % self.slots.len();
-        // SAFETY: `cb` is recording; the slot's previous frame finished frames ago (every
-        // submission of the replay is waited for before the next starts).
+        if self.cur.is_none() {
+            if self.skipped {
+                return;
+            }
+            let Some(slot) = self.acquire() else {
+                // the ring is full of frames still on the GPU: this frame is not measured
+                self.skipped = true;
+                self.accum.push_back(None);
+                return;
+            };
+            // SAFETY: `cb` is recording; the slot is not pending, so its previous frame was
+            // read back (every submission of the replay is waited for before the next starts).
+            unsafe {
+                self.d
+                    .cmd_reset_query_pool(cb, self.slots[slot], 0, 2 * MAX_PAIRS);
+            }
+            self.cur = Some(slot);
+            self.pairs = 0;
+            self.pending.push_back(Pending { slot, pairs: 0 });
+        }
+        if self.pairs >= MAX_PAIRS {
+            return;
+        }
+        let slot = self.cur.unwrap();
+        let q = 2 * self.pairs;
+        // SAFETY: `cb` is recording, the query was reset at the start of the frame.
         unsafe {
-            self.d
-                .cmd_reset_query_pool(cb, self.slots[slot], 0, 2);
             self.d.cmd_write_timestamp(
                 cb,
                 ash::vk::PipelineStageFlags::TOP_OF_PIPE,
                 self.slots[slot],
-                0,
+                q,
             );
         }
-        self.pending.push_back(slot);
+        self.pairs += 1;
+        self.open = true;
+        if let Some(p) = self.pending.back_mut() {
+            p.pairs = self.pairs;
+        }
     }
 
-    /// At the last submission of the frame: stamp its end.
+    /// At the end of a submission of the frame: stamp the end of its pair.
     pub(super) fn end(&mut self, cb: ash::vk::CommandBuffer) {
-        let Some(&slot) = self.pending.back() else {
+        let (Some(slot), true) = (self.cur, self.open) else {
             return;
         };
-        // SAFETY: `cb` is recording; the start stamp of this frame was written.
+        // SAFETY: `cb` is recording; the start stamp of this pair was written.
         unsafe {
             self.d.cmd_write_timestamp(
                 cb,
                 ash::vk::PipelineStageFlags::BOTTOM_OF_PIPE,
                 self.slots[slot],
-                1,
+                2 * self.pairs - 1,
             );
         }
+        self.open = false;
     }
 
-    /// Reads back the frames whose timestamps are ready, oldest first, without waiting.
+    /// A submission whose recording began failed (or left `execute` before its end): its
+    /// queries were never written, so the frame is dropped instead of blocking the queue, and
+    /// marked as not measured.
+    pub(super) fn abort(&mut self) {
+        if let Some(slot) = self.cur.take() {
+            if self.pending.back().is_some_and(|p| p.slot == slot) {
+                self.pending.pop_back();
+            }
+            self.accum.push_back(None);
+        }
+        self.pairs = 0;
+        self.open = false;
+        self.skipped = true;
+    }
+
+    /// The frame's `execute` is over: the next submission opens a new slot.
+    pub(super) fn frame_done(&mut self) {
+        self.cur = None;
+        self.pairs = 0;
+        self.open = false;
+        self.skipped = false;
+    }
+
+    /// Reads back the frames whose timestamps are ready, oldest first, without waiting; each
+    /// frame's GPU time is the sum of the spans of its submissions.
     pub(super) fn poll(&mut self) {
-        while let Some(&slot) = self.pending.front() {
-            let mut t = [0u64; 2];
-            // SAFETY: the two queries of the slot were written by its frame's submissions.
+        while let Some(&Pending { slot, pairs }) = self.pending.front() {
+            let n = pairs as usize;
+            if n == 0 {
+                self.accum.push_back(None);
+                self.pending.pop_front();
+                continue;
+            }
+            let mut t = vec![0u64; 2 * n];
+            // SAFETY: the queries of the slot were written by its frame's submissions.
             let r = unsafe {
                 self.d.get_query_pool_results(
                     self.slots[slot],
@@ -390,17 +512,22 @@ impl GpuProbe {
             if r.is_err() {
                 break;
             }
-            self.accum_ticks += span_ticks(t[0], t[1], self.mask);
-            self.accum_frames += 1;
+            let mut ticks = 0u64;
+            for i in 0..n {
+                ticks += span_ticks(t[2 * i], t[2 * i + 1], self.mask);
+            }
+            self.accum
+                .push_back(Some(ticks as f64 * self.period / 1e6));
             self.pending.pop_front();
         }
     }
 
-    /// The GPU ms of the frames read back since the last call; None when none was.
+    /// The GPU ms of the last frame read back since the last call: of one frame, comparable to
+    /// `frame_ms`; None when that frame was not measured.
     pub(super) fn take_frame_ms(&mut self) -> Option<f64> {
-        let frames = std::mem::take(&mut self.accum_frames);
-        let ticks = std::mem::take(&mut self.accum_ticks);
-        (frames > 0).then(|| ticks as f64 * self.period / 1e6)
+        let last = self.accum.pop_back();
+        self.accum.clear();
+        last.flatten()
     }
 }
 
@@ -1175,6 +1302,7 @@ mod tests {
                 p.end(cb);
             })
             .unwrap();
+            p.frame_done();
             p.poll();
         }
         let ms = p.take_frame_ms().expect("two frames were submitted and waited");
@@ -1187,9 +1315,132 @@ mod tests {
                 p.end(cb);
             })
             .unwrap();
+            p.frame_done();
         }
         p.poll();
         assert!(p.take_frame_ms().is_some());
+    }
+
+    #[test]
+    fn a_cpu_sleep_between_two_submissions_is_not_gpu_time() {
+        let Some(g) = super::super::tests::gpu_or_skip() else {
+            return;
+        };
+        let Some(mut p) = GpuProbe::new(&g) else { return };
+        // one frame, two submissions (a texture sync pass, then the draws), 60 ms of CPU
+        // between them with the GPU idle
+        g.submit_once(|_d, cb| {
+            p.begin(cb);
+            p.end(cb);
+        })
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        g.submit_once(|_d, cb| {
+            p.begin(cb);
+            p.end(cb);
+        })
+        .unwrap();
+        p.frame_done();
+        p.poll();
+        let ms = p.take_frame_ms().expect("the frame was measured");
+        assert!(
+            ms < 60.0,
+            "the 60 ms CPU sleep leaked into the {ms} ms of GPU time"
+        );
+    }
+
+    #[test]
+    fn more_pairs_than_ring_slots_in_one_frame_add_up() {
+        let Some(g) = super::super::tests::gpu_or_skip() else {
+            return;
+        };
+        let Some(mut p) = GpuProbe::new(&g) else { return };
+        let n = PROBE_SLOTS + 2;
+        for _ in 0..n {
+            g.submit_once(|_d, cb| {
+                p.begin(cb);
+                p.end(cb);
+            })
+            .unwrap();
+        }
+        p.frame_done();
+        assert_eq!(p.pending.len(), 1, "one frame holds one slot");
+        assert_eq!(
+            p.pending[0].pairs as usize, n,
+            "every submission stamped its pair in the slot"
+        );
+        p.poll();
+        assert!(p.pending.is_empty(), "the frame was read back");
+        assert!(p.take_frame_ms().is_some(), "and measured");
+    }
+
+    #[test]
+    fn more_frames_than_slots_between_polls_are_all_read() {
+        let Some(g) = super::super::tests::gpu_or_skip() else {
+            return;
+        };
+        let Some(mut p) = GpuProbe::new(&g) else { return };
+        for _ in 0..PROBE_SLOTS + 2 {
+            g.submit_once(|_d, cb| {
+                p.begin(cb);
+                p.end(cb);
+            })
+            .unwrap();
+            p.frame_done();
+        }
+        // no poll in between: the ring filled up, `begin` polled on its own
+        p.poll();
+        assert!(
+            p.pending.is_empty(),
+            "no slot was reused while pending: all frames were read"
+        );
+        assert!(p.take_frame_ms().is_some());
+    }
+
+    #[test]
+    fn a_begin_without_an_end_does_not_block_later_frames() {
+        let Some(g) = super::super::tests::gpu_or_skip() else {
+            return;
+        };
+        let Some(mut p) = GpuProbe::new(&g) else { return };
+        // a submission whose start was recorded but that failed: its end query was never
+        // written, so the frame is aborted instead of blocking the front of the queue
+        g.submit_once(|_d, cb| {
+            p.begin(cb);
+        })
+        .unwrap();
+        p.abort();
+        p.frame_done();
+        for _ in 0..2 {
+            g.submit_once(|_d, cb| {
+                p.begin(cb);
+                p.end(cb);
+            })
+            .unwrap();
+            p.frame_done();
+        }
+        p.poll();
+        assert!(
+            p.pending.is_empty(),
+            "the aborted frame did not block the queue"
+        );
+        assert!(p.take_frame_ms().is_some(), "the later frames were measured");
+    }
+
+    #[test]
+    fn a_fence_wait_is_not_cpu_time() {
+        let t0 = std::time::Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let total_ms = t0.elapsed().as_secs_f64() * 1e3;
+        assert!(total_ms >= 30.0);
+        // half of the elapsed was a fence wait: cpu is only the other half
+        let waited_ns = (t0.elapsed().as_nanos() / 2) as u64;
+        let w = worked_ms(t0, waited_ns);
+        assert!(
+            w < total_ms - 5.0,
+            "{w} ms still counts the fence wait ({total_ms} ms elapsed)"
+        );
+        assert!(w > total_ms / 2.0 - 10.0, "{w} ms lost real work too");
     }
 
     #[test]

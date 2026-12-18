@@ -17,7 +17,25 @@ use ash::{
     ext::conservative_rasterization, ext::external_memory_host, ext::memory_budget,
     ext::mesh_shader, khr, vk, Device, Entry, Instance,
 };
+use std::cell::Cell;
 use std::sync::Mutex;
+
+thread_local! {
+    /// Nanoseconds this thread's `submit_once` calls spent waiting for their fence, so a
+    /// caller can leave the waits out of its own CPU time (the overlay's cpu line).
+    static SUBMIT_WAIT_NS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Zeroes the fence-wait counter of this thread.
+pub fn reset_submit_wait_ns() {
+    SUBMIT_WAIT_NS.with(|c| c.set(0));
+}
+
+/// The nanoseconds this thread's `submit_once` calls waited for their fences since the last
+/// `reset_submit_wait_ns`.
+pub fn submit_wait_ns() -> u64 {
+    SUBMIT_WAIT_NS.with(|c| c.get())
+}
 
 /// Whether pipelines can ask for robust buffer and image access on their own
 /// (`VK_EXT_pipeline_robustness`, with `robustBufferAccess2` and `robustImageAccess2` of
@@ -1000,7 +1018,9 @@ impl Gpu {
                 vk_try("vkQueueSubmit", d.queue_submit(*q, &sub, fence))
             };
             submitted?;
+            let w0 = std::time::Instant::now();
             let waited = vk_try("vkWaitForFences", wait_fence(d, fence, "a submission"));
+            SUBMIT_WAIT_NS.with(|c| c.set(c.get() + w0.elapsed().as_nanos() as u64));
             // The fence is unsignalled again for the next call, even after a failed wait.
             vk_try("vkResetFences", d.reset_fences(&[fence]))?;
             waited
@@ -1257,5 +1277,16 @@ mod tests {
         g.submit_once(|_, _| n += 1).unwrap();
         assert_eq!(n, 2);
         assert_eq!(g.submit_handles().unwrap(), first);
+    }
+
+    #[test]
+    fn submit_once_counts_its_fence_wait() {
+        let Some(g) = gpu_or_skip() else { return };
+        reset_submit_wait_ns();
+        g.submit_once(|_, _| {}).unwrap();
+        assert!(
+            submit_wait_ns() > 0,
+            "the wait for the fence was counted, so callers can leave it out of their CPU time"
+        );
     }
 }
