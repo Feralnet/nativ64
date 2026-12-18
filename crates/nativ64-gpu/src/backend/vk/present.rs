@@ -193,10 +193,15 @@ pub fn set_exit_writer(w: DumpWriter) {
 /// process from exiting.
 pub fn flush_dumps_at_exit() {
     const LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
-    let w = EXIT_WRITER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let w = EXIT_WRITER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     if let Some(w) = w {
         if !w.flush_timeout(LIMIT) {
-            eprintln!("nativ64-gpu: the exit dump flush did not finish in 5 s; going on without it");
+            eprintln!(
+                "nativ64-gpu: the exit dump flush did not finish in 5 s; going on without it"
+            );
         }
     }
 }
@@ -231,7 +236,15 @@ impl DumpWriter {
     pub(crate) fn stuck_for_test() -> Self {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::mem::forget(rx);
-        Self::from_sender(tx)
+        let w = Self::from_sender(tx);
+        // the queue is full as well: handing over the flush must not block either
+        let full = w.tx.try_send(DumpMsg::Job(DumpJob {
+            frame: 0,
+            dir: std::path::PathBuf::new(),
+            items: Vec::new(),
+        }));
+        assert!(full.is_ok());
+        w
     }
 
     /// A writer over an existing channel (tests).
@@ -256,7 +269,10 @@ impl DumpWriter {
         {
             Ok(()) => true,
             Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                let n = self.skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                let n = self
+                    .skipped
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1;
                 eprintln!("dump frame {frame} skipped: the dump queue is full ({n} skipped)");
                 false
             }
@@ -285,12 +301,22 @@ impl DumpWriter {
 
     /// Wait until every queued dump is written, at most `limit`; false when it did not finish.
     pub fn flush_timeout(&self, limit: std::time::Duration) -> bool {
+        use std::sync::mpsc::TrySendError;
+        let end = std::time::Instant::now() + limit;
         let (tx, rx) = std::sync::mpsc::channel();
-        if self.tx.send(DumpMsg::Flush(tx)).is_ok() {
-            rx.recv_timeout(limit).is_ok()
-        } else {
-            true
+        let mut msg = DumpMsg::Flush(tx);
+        // a full queue behind a stuck writer must not block past the limit either
+        loop {
+            match self.tx.try_send(msg) {
+                Ok(()) => break,
+                Err(TrySendError::Disconnected(_)) => return true,
+                Err(TrySendError::Full(_)) if std::time::Instant::now() >= end => return false,
+                Err(TrySendError::Full(m)) => msg = m,
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        rx.recv_timeout(end.saturating_duration_since(std::time::Instant::now()))
+            .is_ok()
     }
 
     /// The dumps skipped because the queue was full.
@@ -660,8 +686,7 @@ impl<'g> VkBackend<'g> {
     /// present; an explicit one (a replay, or the frame `NATIV64_DUMP_DRAWS` names) blocks
     /// until the queue has room, so it is always written.
     pub(super) fn submit_dump(&mut self, dir: &Path, items: Vec<(Readback, String)>) {
-        let explicit =
-            super::restore::replay_mode() || super::inspect::is_draws_frame(self.frames);
+        let explicit = super::restore::replay_mode() || super::inspect::is_draws_frame(self.frames);
         let w = self.dump_writer.get_or_insert_with(|| {
             let w = DumpWriter::spawn(2);
             set_exit_writer(w.clone());

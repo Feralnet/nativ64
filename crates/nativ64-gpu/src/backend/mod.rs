@@ -227,7 +227,8 @@ mod tests {
         vk::flush_dumps_at_exit();
         let elapsed = t.elapsed();
         assert!(
-            elapsed >= std::time::Duration::from_secs(5) && elapsed < std::time::Duration::from_secs(8),
+            elapsed >= std::time::Duration::from_secs(5)
+                && elapsed < std::time::Duration::from_secs(8),
             "the exit flush returned after {elapsed:?}, not within its 5 s limit"
         );
     }

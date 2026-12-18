@@ -71,8 +71,8 @@ pub(crate) use device::{entry, loader_lock};
 pub use device::{AdapterInfo, Gpu};
 pub use draw::DrawSkips;
 pub use memory::{AlignedBuf, HostBuffer};
-pub use present::{dump_wanted, note_timed_dump, write_png, Window};
 pub(crate) use present::flush_dumps_at_exit;
+pub use present::{dump_wanted, note_timed_dump, write_png, Window};
 #[cfg(test)]
 pub(crate) use present::{set_exit_writer as set_exit_writer_for_test, DumpWriter};
 pub use replay::{Readback, ReplayStats, VkBackend};
