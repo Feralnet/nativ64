@@ -68,6 +68,7 @@ use crate::fx::{HashMap, HashSet};
 use crate::texture::{detile, detile_slice};
 use ash::{vk, Device};
 use nativ64::api_ms_win_core_memory as table;
+use std::collections::BTreeMap;
 
 const TEXTURE1D: u32 = 2;
 const TEXTURE2D: u32 = 3;
@@ -81,6 +82,34 @@ pub(super) type TexKey = [u32; 10];
 
 /// A placed view's image: the address and the resource description words.
 pub(super) type PlacedKey = (u64, [u32; 14]);
+
+/// By start address, with the exclusive end of the host layout. The high water mark
+/// bounds how far before a changed range an overlapping image could start. Removing
+/// the largest image may leave a wider search but never hides an overlap.
+#[derive(Default)]
+struct PlacedSpans {
+    ends: BTreeMap<PlacedKey, u64>,
+    longest: u64,
+}
+
+impl PlacedSpans {
+    fn insert(&mut self, key: PlacedKey, size: u64) {
+        self.longest = self.longest.max(size);
+        self.ends.insert(key, key.0.saturating_add(size));
+    }
+
+    fn candidates(&self, at: usize, len: usize) -> impl Iterator<Item = (&PlacedKey, &u64)> {
+        let start = at as u64;
+        let first = start.saturating_sub(self.longest);
+        let end = at.saturating_add(len) as u64;
+        self.ends.range((first, [0; 14])..(end, [0; 14]))
+    }
+
+    fn over(&self, at: usize, len: usize) -> impl Iterator<Item = PlacedKey> + '_ {
+        self.candidates(at, len)
+            .filter_map(move |(&key, &to)| ((at as u64) < to).then_some(key))
+    }
+}
 
 /// What a registry index holds, for the descriptor sets.
 #[derive(Clone)]
@@ -156,7 +185,9 @@ pub(super) struct TexState {
     /// The registry indices whose entry is a texture of the resource.
     by_res: HashMap<usize, Vec<u32>>,
     /// The registry indices whose entry is the placed image.
-    by_placed: HashMap<PlacedKey, Vec<u32>>,
+    by_placed: BTreeMap<PlacedKey, Vec<u32>>,
+    /// Resident placed images can outlive their registry entries.
+    placed_spans: PlacedSpans,
     /// Per address, the resource whose image the GPU took last: what a placed view there
     /// reads instead of title memory, which GPU writes never reach.
     written_at: HashMap<u64, usize>,
@@ -1261,14 +1292,12 @@ pub(super) fn placed_desc(words: &[u32; 14]) -> ResourceDesc {
 
 /// Queues the descriptors of every placed view at `address` to be written again.
 fn rewrite_placed_at(
-    by_placed: &HashMap<PlacedKey, Vec<u32>>,
+    by_placed: &BTreeMap<PlacedKey, Vec<u32>>,
     rewrite: &mut HashSet<u32>,
     address: u64,
 ) {
-    for (key, indices) in by_placed {
-        if key.0 == address {
-            rewrite.extend(indices.iter().copied());
-        }
+    for (_, indices) in by_placed.range((address, [0; 14])..=(address, [u32::MAX; 14])) {
+        rewrite.extend(indices.iter().copied());
     }
 }
 
@@ -1324,12 +1353,16 @@ impl<'g> VkBackend<'g> {
 
     fn add_placed(&mut self, key: PlacedKey, t: &TitleImage) {
         debug_assert!(!self.placed.contains_key(&key));
+        self.tex
+            .placed_spans
+            .insert(key, t.layout.as_ref().map_or(1, |l| l.size));
         self.stats.placed += 1;
         self.stats.placed_bytes += t.size;
     }
 
     fn remove_placed(&mut self, key: PlacedKey) -> Option<TitleImage> {
         let t = self.placed.remove(&key)??;
+        self.tex.placed_spans.ends.remove(&key);
         self.stats.placed -= 1;
         self.stats.placed_bytes -= t.size;
         Some(t)
@@ -1514,22 +1547,14 @@ impl<'g> VkBackend<'g> {
         if changed.is_empty() || self.placed.is_empty() {
             return;
         }
-        let gone: Vec<PlacedKey> = self
-            .placed
-            .iter()
-            .filter_map(|(k, t)| {
-                let t = t.as_ref()?;
-                let a = k.0 as usize;
-                let size = t.layout.as_ref().map_or(1, |l| l.size as usize);
-                let b = a.saturating_add(size);
-                (!t.gpu_owned
-                    && changed
-                        .iter()
-                        .any(|&(c, n)| c < b && a < c.saturating_add(n)))
-                .then_some(*k)
-            })
-            .collect();
+        let mut gone = HashSet::default();
+        for &(at, len) in changed {
+            gone.extend(self.tex.placed_spans.over(at, len));
+        }
         for key in gone {
+            if matches!(self.placed.get(&key), Some(Some(t)) if t.gpu_owned) {
+                continue;
+            }
             if let Some(t) = self.remove_placed(key) {
                 // SAFETY: the GPU is idle between submissions.
                 unsafe { self.destroy(t) };
@@ -3323,6 +3348,26 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn placed_changes_probe_only_nearby_addresses() {
+        let mut spans = PlacedSpans::default();
+        for i in 0..25000 {
+            spans.insert((i * 4096, [0; 14]), 128);
+        }
+        let gap = spans.candidates(1 << 30, 4096);
+        assert_eq!(gap.count(), 0);
+        let at = 15000 * 4096;
+        assert_eq!(spans.candidates(at as usize, 4096).count(), 1);
+        spans.insert((at, [1; 14]), 8192);
+        // A write straddling a boundary reaches both layouts, even at the same address.
+        assert_eq!(spans.over(at as usize + 127, 2).count(), 2);
+        assert_eq!(
+            spans.over(at as usize + 128, 1).collect::<Vec<_>>(),
+            [(at, [1; 14])]
+        );
+        assert_eq!(spans.over(at as usize + 8192, 1).count(), 1);
+    }
+
+    #[test]
     fn a_placed_image_over_changed_memory_is_freed() {
         let _changes = crate::backend::vk::tests::gpu_changes_lock();
         let Some(g) = gpu_or_skip() else { return };
@@ -3364,6 +3409,7 @@ pub(super) mod tests {
         // memory under it changed: the image goes, and the descriptor is written again
         b.drop_placed_over(&[(green as usize + 16, 16)]);
         assert_eq!(b.placed.values().flatten().count(), 0);
+        assert!(b.tex.placed_spans.ends.is_empty());
         b.refresh_stats();
         assert_eq!((b.stats.placed, b.stats.placed_bytes), (0, 0));
         assert_eq!(
