@@ -250,6 +250,22 @@ win32! {
     Native fn HeapUnlock(heap: usize) -> i32 { with_heap(heap, |_| {}) as i32 }
 }
 
+pub mod l2 {
+    use super::*;
+
+    win32! {
+        // The L2 module carries the `LocalFree` some titles import from it.
+        module "api-ms-win-core-heap";
+        Native fn LocalFree(p: *mut c_void) -> *mut c_void {
+            if (p as usize) == LMEM_INVALID_HANDLE || free_in(process_heap(), p) != 0 {
+                std::ptr::null_mut()
+            } else {
+                p
+            }
+        }
+    }
+}
+
 pub mod obsolete {
     use super::*;
 
@@ -401,5 +417,10 @@ mod tests {
             assert!(LocalFree(l).is_null());
             assert!(LocalFree(std::ptr::null_mut()).is_null());
         }
+    }
+
+    #[test]
+    fn local_free_is_registered_for_the_l2_heap_module() {
+        assert!(crate::lookup("api-ms-win-core-heap-l2-1-0.dll", "LocalFree").is_some());
     }
 }

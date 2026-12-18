@@ -80,6 +80,17 @@ serializes commits; callbacks run after it is released. Quota is the minimum of
 256 MiB minus committed blob usage and available disk space. Reads hold file snapshots
 and copy directly into the caller's buffer; the provider keeps no payload cache.
 
+`mfplat` (`src/mfplat.rs`) is the Media Foundation core: `MFStartup`/`MFShutdown` (a reference
+count), `MFGetSystemTime` (100 ns ticks on `CLOCK_MONOTONIC`), and real `IMFAttributes` stores from
+`MFCreateAttributes`/`MFCreateMediaType` — UINT32/UINT64/double/GUID/STRING/BLOB items in the
+published slot order, `PROPVARIANT` get/set for those types, item-by-index and copy; a media type
+adds `GetMajorType` and `IsEqual`. `MFCreateSourceResolver` and
+`MFCreateSourceReaderFromMediaSource` stay unimplemented imports: both need a byte-stream /
+media-source model, and a resolver that cannot resolve would be worse than an absent one.
+`winhttp.WinHttpCrackUrl` splits an http/https URL into `URL_COMPONENTS` (a NULL pointer with a
+non-zero length points into the caller's string, a non-NULL one copies into its buffer, default
+ports filled, other schemes refused with `ERROR_WINHTTP_UNRECOGNIZED_SCHEME`).
+
 Diagnostics on stderr are off unless `NATIV64_LOG` lists channels (comma separated, read once):
 `debug` echoes the strings passed to `OutputDebugString*` and the `LoadLibrary*` calls that fail, `seh` prints each exception as its
 dispatch starts (software ones too) with its callers (return addresses as `module+offset`; in

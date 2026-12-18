@@ -69,6 +69,7 @@ pub mod hid;
 pub mod imm32;
 pub mod keyboard;
 mod log;
+pub mod mfplat;
 pub mod mmdevapi;
 pub mod msvcp140;
 pub mod ntdll;
@@ -118,9 +119,11 @@ pub static TABLES: &[&[Export]] = &[
     api_ms_win_core_handle::EXPORTS,
     api_ms_win_core_heap::EXPORTS,
     api_ms_win_core_heap::obsolete::EXPORTS,
+    api_ms_win_core_heap::l2::EXPORTS,
     api_ms_win_core_interlocked::EXPORTS,
     api_ms_win_core_libraryloader::EXPORTS,
     api_ms_win_core_localization::EXPORTS,
+    mfplat::EXPORTS,
     api_ms_win_core_memory::EXPORTS,
     api_ms_win_core_nls::EXPORTS,
     api_ms_win_core_registry::EXPORTS,
